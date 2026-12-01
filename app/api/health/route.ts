@@ -1,5 +1,5 @@
 import { classifyReply } from "../../../lib/classify";
-import { getDb, isTemporaryDb } from "../../../lib/db";
+import { databaseUrl, getDb, isTemporaryDb } from "../../../lib/db";
 import { getMail, GmailInbox, GmailMailer } from "../../../lib/mail";
 
 export const runtime = "nodejs";
@@ -56,6 +56,15 @@ export async function GET(req: Request) {
     // Names only (never values) of configuration variables present, to diagnose setup.
     body.envNames = Object.keys(process.env).filter((k) => /POSTGRES|DATABASE|SUPABASE|GMAIL|GEMINI|MAIL|SMTP|CRON|ADMIN/i.test(k)).sort();
     body.environment = process.env.VERCEL_ENV || "local";
+    const u = databaseUrl();
+    if (u) {
+      try {
+        const h = new URL(u);
+        body.dbEndpoint = `${/pooler\.supabase\.com$/.test(h.hostname) ? "supabase pooler" : /\.supabase\.co$/.test(h.hostname) ? "supabase direct (IPv6; may not work on Vercel)" : "other"}, port ${h.port || "5432"}`;
+      } catch {
+        body.dbEndpoint = "unparseable connection string (check special characters in the password)";
+      }
+    }
   }
   return Response.json(body, { headers: { "Cache-Control": "no-store" } });
 }
