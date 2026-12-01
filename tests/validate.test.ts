@@ -76,3 +76,11 @@ describe("file validation (RUBRIC D1–D13)", () => {
     expect(v({ Guests: guests(1000), Event: event() }).ok).toBe(true);
   });
 });
+
+describe("embedded schema", () => {
+  it("matches db/schema.sql", async () => {
+    const fs = await import("fs");
+    const { SCHEMA_SQL } = await import("../lib/db/schema");
+    expect(SCHEMA_SQL).toBe(fs.readFileSync("db/schema.sql", "utf8"));
+  });
+});

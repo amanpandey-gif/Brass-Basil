@@ -30,10 +30,10 @@
     "postgres": "^4.2.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "@electric-sql/pglite": "^0.6.1"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.1",
     "@electric-sql/pglite-socket": "^0.3.1",
     "@types/mailparser": "^3.9.0",
     "@types/node": "^26.6.11",

@@ -1,5 +1,4 @@
-import fs from "fs";
-import path from "path";
+import { SCHEMA_SQL } from "./schema";
 
 /** Minimal SQL interface. Production: Postgres (Supabase) via `postgres`. Tests/local: PGlite (in-process Postgres). */
 export interface Db {
@@ -11,9 +10,11 @@ export interface Db {
 let shared: Promise<Db> | null = null;
 
 export function schemaSql(): string {
-  const p = path.join(process.cwd(), "db", "schema.sql");
-  return fs.readFileSync(p, "utf8");
+  return SCHEMA_SQL;
 }
+
+/** True when running without DATABASE_URL: an in-process database that resets when the server restarts. */
+export const isTemporaryDb = () => !process.env.DATABASE_URL;
 
 async function postgresDb(url: string): Promise<Db> {
   const { default: postgres } = await import("postgres");
@@ -56,9 +57,8 @@ export async function pgliteDb(): Promise<Db> {
 export function getDb(): Promise<Db> {
   if (!shared) {
     const url = process.env.DATABASE_URL;
-    if (url) shared = postgresDb(url);
-    else if (process.env.NODE_ENV === "production" && process.env.VERCEL) shared = Promise.reject(new Error("DATABASE_URL is not configured"));
-    else shared = pgliteDb();
+    // Without DATABASE_URL (local dev, or production before Supabase is connected) use an in-process Postgres.
+    shared = url ? postgresDb(url) : pgliteDb();
     shared.catch(() => { shared = null; });
   }
   return shared;

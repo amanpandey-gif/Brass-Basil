@@ -18,6 +18,8 @@ function greeting() {
 
 export default function Home() {
   const { data, error, loading } = usePoll<Overview>("/api/events");
+  const { data: health } = usePoll<{ db: string; email: string }>("/api/health", 60_000);
+  const setupGaps = health ? [health.email !== "gmail" && "emails are simulated, not delivered (Gmail not connected)", health.db !== "ok" && "data is kept in temporary memory (database not connected)"].filter(Boolean) : [];
   const now = useNow();
   const live = (data?.runs || []).filter((r) => r.status === "active").sort((a, b) => +new Date(a.closesAt) - +new Date(b.closesAt));
   const chasing = live.reduce((a, r) => a + (r.guests - r.replied), 0);
@@ -39,6 +41,7 @@ export default function Home() {
           : <span className="soft">Drop in a guest list and the desk does the chasing.</span>}
       </h1>
       {error && <ErrorBox msg={error} />}
+      {setupGaps.length > 0 && <div className="call brass section" role="status"><h3>Setup in progress</h3><div className="muted small">Right now {setupGaps.join(", and ")}.</div></div>}
 
       <div className="grid g-main section">
         {next ? (

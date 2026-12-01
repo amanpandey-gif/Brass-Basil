@@ -1,4 +1,4 @@
-import { getDb } from "../../../lib/db";
+import { getDb, isTemporaryDb } from "../../../lib/db";
 import { getMail } from "../../../lib/mail";
 
 export const runtime = "nodejs";
@@ -9,6 +9,7 @@ export async function GET() {
   try {
     const d = await getDb();
     await d.query("select 1");
+    if (isTemporaryDb()) db = "temporary (in-memory; set DATABASE_URL)";
   } catch {
     db = "unavailable";
   }
