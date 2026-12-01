@@ -113,17 +113,25 @@ function rows(items: [string, string][]): string {
 }
 const p = (html: string) => `<p style="margin:0 0 14px;font:16px/1.6 ${SANS};color:${C.ink}">${html}</p>`;
 
-function buttons(desk: string, threadSubj: string): string {
-  const mail = (body: string) => `mailto:${desk}?subject=${encodeURIComponent(`Re: ${threadSubj}`)}&body=${encodeURIComponent(body)}`;
+type Links = { base?: string; token?: string };
+const pageLink = (l: Links, q: string) => (l.base && l.token ? `${l.base}/r/${l.token}?${q}` : null);
+
+function buttons(desk: string, threadSubj: string, l: Links = {}): string {
+  const mailto = (body: string) => `mailto:${desk}?subject=${encodeURIComponent(`Re: ${threadSubj}`)}&body=${encodeURIComponent(body)}`;
+  const mail = (body: string) => pageLink(l, body.startsWith("Yes") ? "a=yes" : "a=no") || mailto(body);
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:4px 0 20px"><tr>
     <td width="50%" style="padding-right:6px"><a href="${e(mail("Yes, I'll be there."))}" style="display:block;background:${C.green};color:#ffffff;text-decoration:none;text-align:center;border-radius:10px;padding:16px 10px;font:600 17px/1.3 ${SANS}">Yes, I'll be there</a></td>
     <td width="50%" style="padding-left:6px"><a href="${e(mail("Sorry, I can't make it."))}" style="display:block;background:#ffffff;color:${C.muted};text-decoration:none;text-align:center;border-radius:10px;padding:15px 10px;border:1px solid ${C.line};font:600 17px/1.3 ${SANS}">Sorry, I can't make it</a></td>
   </tr></table>`;
 }
 
-function askBox(): string {
+function askBox(l: Links = {}): string {
   const chips = ["Vegetarian", "Vegan", "Jain", "Gluten-free", "Dairy-free", "Nut allergy", "Halal", "Other"]
-    .map((c) => `<span style="display:inline-block;margin:0 6px 8px 0;padding:6px 14px;border:1px solid #cfdccb;border-radius:999px;background:#ffffff;font:14px/1.2 ${SANS};color:${C.ink}">${c}</span>`).join("");
+    .map((c) => {
+      const href = pageLink(l, `a=yes&d=${encodeURIComponent(c)}`);
+      const style = `display:inline-block;margin:0 6px 8px 0;padding:6px 14px;border:1px solid #cfdccb;border-radius:999px;background:#ffffff;font:14px/1.2 ${SANS};color:${C.ink};text-decoration:none`;
+      return href ? `<a href="${e(href)}" style="${style}">${c}</a>` : `<span style="${style}">${c}</span>`;
+    }).join("");
   return `<div style="background:${C.greenSoft};border:1px solid #d8e3d4;border-radius:12px;padding:18px 18px 10px;margin:0 0 20px">
     <div style="font:600 12px/1.4 ${SANS};letter-spacing:.14em;text-transform:uppercase;color:${C.green};margin-bottom:10px">Also tell us</div>
     ${p(`<b>Is anyone coming with you?</b> If so, how many are you bringing? We already have you down, so this is just the extra guests.`)}
@@ -150,11 +158,12 @@ const first = (g: HtmlGuest) => (g?.name ? e(g.name.split(/\s+/)[0]) : "there");
 const dietLine = (d: { category: string; count: number }[] = []) => (d.length ? d.map((x) => `${x.count} ${x.category}`).join(", ") : "None stated");
 
 /** Designed HTML version of an email. The plain-text part is always the stored text, unchanged. */
-export function renderHtml(kind: string, run: HtmlRun, g: HtmlGuest, text: string, desk: string): string {
+export function renderHtml(kind: string, run: HtmlRun, g: HtmlGuest, text: string, desk: string, links: Links = {}): string {
   const title = run.event_name || run.event_id;
   const subj = threadSubject(run);
   const meta = rows([["Replies close", closesLabel(run.closes_at)], ["Reference", run.event_id]]);
-  const ask = `${p(`<b style="font-size:19px">Will you be joining us?</b>`)}${buttons(desk, subj)}${askBox()}${p(`<span style="color:${C.muted}">A single line in reply is more than enough.</span>`)}`;
+  const hasPage = !!pageLink(links, "a=yes");
+  const ask = `${p(`<b style="font-size:19px">Will you be joining us?</b>`)}${buttons(desk, subj, links)}${askBox(links)}${p(`<span style="color:${C.muted}">${hasPage ? "Tap any option to choose on a short page, then press <b>Send reply</b>. Or just reply to this email in your own words; a single line is more than enough." : "A single line in reply is more than enough."}</span>`)}`;
   const seats = 1 + (g?.plus_ones || 0);
   switch (kind) {
     case "invite":

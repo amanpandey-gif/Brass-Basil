@@ -63,7 +63,7 @@ async function ensureSetup(db: Db): Promise<void> {
 
 async function postgresDb(url: string): Promise<Db> {
   const { default: postgres } = await import("postgres");
-  const sql = postgres(url, { prepare: false, max: 3, idle_timeout: 20, connect_timeout: 15, onnotice: () => {} });
+  const sql = postgres(url, { prepare: false, max: Number(process.env.DB_POOL_MAX || 3), idle_timeout: 20, connect_timeout: 15, onnotice: () => {} });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   type Runner = { unsafe: (q: string, p?: any[]) => Promise<unknown> };
   const wrap = (s: Runner, root: boolean): Db => ({

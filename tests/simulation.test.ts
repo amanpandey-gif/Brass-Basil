@@ -270,7 +270,8 @@ describe("designed emails", () => {
     expect(inv.subject).toBe("[EV-01] You're invited: Annual Client Dinner");
     expect(inv.text).toMatch(/^Hi Guest,/);
     expect(inv.html).toContain("Will you be joining us?");
-    expect(inv.html).toContain("mailto:desk@basil-brass.test?subject=Re%3A%20%5BEV-01%5D%20You're%20invited");
+    expect(inv.html).toMatch(/href="http:\/\/localhost:3000\/r\/[0-9a-f]{32}\?a=yes"/);
+    expect(inv.html).toContain("Send reply");
     expect(inv.html).toContain("Also tell us");
     await h.advance(2);
     expect(h.sentTo("g1@guest.test")[2].html).toContain("Reminder 2 of 2");
@@ -279,5 +280,45 @@ describe("designed emails", () => {
     expect(final.text).toBe("G001 | NO_REPLY | 0\n\nTotal headcount: 0\n\nDietary requirements:\nNone");
     expect(final.html).toContain("G001 | NO_REPLY | 0");
     expect(final.html).not.toContain("on the guest list");
+  });
+});
+
+describe("RSVP page (select options, then Send)", () => {
+  it("links in the email open the guest's page; only Send records the answer; ack goes out in the thread", async () => {
+    const { getRsvp, submitRsvp } = await import("../lib/desk");
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(3), Event: event(3, 5, 20) });
+    const inv = h.sentTo("g1@guest.test")[0];
+    const token = inv.html!.match(/\/r\/([0-9a-f]{32})\?a=yes/)![1];
+    expect(inv.html).toContain(`/r/${token}?a=yes&amp;d=Vegetarian`);
+    // Opening the page changes nothing
+    const view = await getRsvp(h.ctx, token);
+    expect(view).toMatchObject({ open: true, state: "awaiting", eventId: "EV-01" });
+    await h.advance(1);
+    expect((await getRsvp(h.ctx, token))!.state).toBe("awaiting");
+    // Send: yes, +2, 2 vegetarian, 1 jain
+    const r = await submitRsvp(h.ctx, token, { attending: "yes", plusOnes: 2, dietary: { Vegetarian: 2, Jain: 1 } });
+    expect(r.ok).toBe(true);
+    await h.advance(1);
+    const ack = h.sentTo("g1@guest.test").find((m) => /Noted: 3 seats/.test(m.text))!;
+    expect(ack.subject).toBe("[EV-01] You're invited: Annual Client Dinner");
+    expect(ack.inReplyTo).toBe(inv.messageId);
+    // Decline from the page: never emailed again
+    const t2 = h.sentTo("g2@guest.test")[0].html!.match(/\/r\/([0-9a-f]{32})\?a=no/)![1];
+    expect((await submitRsvp(h.ctx, t2, { attending: "no" })).ok).toBe(true);
+    // Validation
+    expect(await submitRsvp(h.ctx, token, { attending: "yes", plusOnes: 11 })).toMatchObject({ ok: false, status: 400 });
+    expect(await submitRsvp(h.ctx, token, { attending: "yes", plusOnes: 0, dietary: { Pizza: 1 } })).toMatchObject({ ok: false, status: 400 });
+    expect(await submitRsvp(h.ctx, token, { attending: "yes", plusOnes: 0, dietary: { Vegan: 2 } })).toMatchObject({ ok: false, status: 400 });
+    expect(await submitRsvp(h.ctx, "0".repeat(32), { attending: "yes" })).toMatchObject({ ok: false, status: 404 });
+    await h.advance(25);
+    const f = h.finalReport()[0];
+    expect(f).toContain("G001 | ATTENDING | 3");
+    expect(f).toContain("G002 | DECLINED | 0");
+    expect(f).toContain("Vegetarian: 2");
+    expect(f).toContain("Jain: 1");
+    expect(h.sentTo("g2@guest.test")).toHaveLength(1);
+    // After close: refused, logged
+    expect(await submitRsvp(h.ctx, t2, { attending: "yes" })).toMatchObject({ ok: false, status: 409 });
   });
 });

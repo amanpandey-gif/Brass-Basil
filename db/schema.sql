@@ -111,3 +111,7 @@ create table if not exists rejected_uploads (
   warnings jsonb not null default '[]',
   created_at timestamptz not null default now()
 );
+
+-- Private per-guest link for the RSVP page (added after first release; safe to re-run).
+alter table guests add column if not exists rsvp_token text not null default replace(gen_random_uuid()::text, '-', '');
+create unique index if not exists guests_rsvp_token_idx on guests (rsvp_token);

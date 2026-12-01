@@ -19,7 +19,7 @@ export type GuestRow = {
   state: SeatGuest["state"]; intent: string | null; plus_ones: number; dietary: { category: string; count: number }[];
   do_not_contact: boolean; muted: boolean; replied: boolean; clarify_sent_at: Date | null; clear_yes_at: Date | null;
   last_reply_at: Date | null; last_reply_text: string | null; final_status: string | null; final_seats: number | null;
-  reminders_sent: number; bounced: boolean;
+  reminders_sent: number; bounced: boolean; rsvp_token: string;
 };
 export type MessageRow = {
   id: string; run_id: string | null; guest_id: string | null; direction: "out" | "in"; kind: string; dedupe_key: string | null;
@@ -32,6 +32,8 @@ const HOST_KINDS = new Set(["escalation", "final", "file_error"]);
 const PRIORITY: Record<string, number> = { file_error: 0, escalation: 1, final: 2, ack: 3, clarify: 3, note: 3, invite: 4, reminder1: 5, reminder2: 5, confirm: 6, waitlist: 6 };
 
 const num = (v: number | string) => Number(v);
+export const appBaseUrl = () =>
+  (process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "http://localhost:3000")).replace(/\/$/, "");
 /** RFC 2606 / 6761 reserved names: real mail is never sent there. */
 export const isReservedDomain = (email: string) =>
   /@(?:[^@]+\.)?(example\.(com|net|org)|[^@]+\.(test|example|invalid|localhost))$/i.test(email.trim());
@@ -171,7 +173,7 @@ async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled
     const [run] = await db.query<RunRow>("select * from runs where id=$1", [m.run_id]);
     if (!run || run.status === "superseded") return cancel("run superseded");
     const [gr] = m.guest_id ? await db.query<GuestRow>("select * from guests where run_id=$1 and guest_id=$2", [m.run_id, m.guest_id]) : [];
-    try { html = T.renderHtml(m.kind, run, gr || null, m.body_text, ctx.mail.mailer.fromAddress); } catch { /* keep the plain layout */ }
+    try { html = T.renderHtml(m.kind, run, gr || null, m.body_text, ctx.mail.mailer.fromAddress, { base: appBaseUrl(), token: gr?.rsvp_token }); } catch { /* keep the plain layout */ }
     if (m.guest_id && !HOST_KINDS.has(m.kind)) {
       const g = gr;
       if (!g) return cancel("guest not found");
@@ -611,4 +613,92 @@ export async function getReports(db: Db) {
     curve, reminderMarks, dietary: diet, seatsTotal, noneStated: Math.max(0, seatsTotal - stated),
     overCapacity: runs.filter((r) => r.seats > r.capacity).length,
   };
+}
+
+
+// ======================= RSVP page (guest picks options, then presses Send) =======================
+
+export type RsvpView = {
+  guestName: string; eventId: string; eventName: string; closesAt: Date; open: boolean; superseded: boolean;
+  state: string; plusOnes: number; dietary: { category: string; count: number }[]; categories: readonly string[]; maxPlusOnes: number;
+};
+
+async function rsvpLookup(db: Db, token: string) {
+  if (!/^[0-9a-f]{32}$/i.test(token)) return null;
+  const [g] = await db.query<GuestRow>("select * from guests where rsvp_token=$1", [token.toLowerCase()]);
+  if (!g) return null;
+  const [run] = await db.query<RunRow>("select * from runs where id=$1", [g.run_id]);
+  return run ? { g, run } : null;
+}
+
+export async function getRsvp(ctx: Ctx, token: string): Promise<RsvpView | null> {
+  const x = await rsvpLookup(ctx.db, token);
+  if (!x) return null;
+  const { g, run } = x;
+  return {
+    guestName: g.name, eventId: run.event_id, eventName: run.event_name || run.event_id, closesAt: run.closes_at,
+    open: run.status === "active" && ctx.now() < new Date(run.closes_at), superseded: run.status === "superseded",
+    state: g.state, plusOnes: g.plus_ones, dietary: g.dietary || [], categories: config.DIETARY_CATEGORIES, maxPlusOnes: config.MAX_PLUS_ONES,
+  };
+}
+
+export type RsvpInput = { attending: "yes" | "no"; plusOnes?: number; dietary?: Record<string, number>; note?: string };
+
+export async function submitRsvp(ctx: Ctx, token: string, input: RsvpInput): Promise<{ ok: true; summary: string } | { ok: false; status: number; error: string }> {
+  const { db } = ctx;
+  const now = ctx.now();
+  const x = await rsvpLookup(db, token);
+  if (!x) return { ok: false, status: 404, error: "This RSVP link isn't valid. Please use the link in your latest invitation email." };
+  const { run } = x;
+  if (run.status === "superseded") return { ok: false, status: 409, error: "This invitation was replaced by a newer one. Please use the link in your latest email." };
+  if (run.status !== "active" || now >= new Date(run.closes_at)) {
+    await log(db, run.id, "late_reply", `${x.g.guest_id} tried to reply on the RSVP page after RSVPs closed; not counted.`, x.g.guest_id, now);
+    return { ok: false, status: 409, error: "Replies for this event have closed, so we can't take your answer now." };
+  }
+  if (input.attending !== "yes" && input.attending !== "no") return { ok: false, status: 400, error: "Please choose whether you're coming." };
+  const plus = input.attending === "yes" ? Math.round(Number(input.plusOnes ?? 0)) : 0;
+  if (!Number.isFinite(plus) || plus < 0 || plus > config.MAX_PLUS_ONES) return { ok: false, status: 400, error: `You can bring between 0 and ${config.MAX_PLUS_ONES} guests.` };
+  const party = plus + 1;
+  const dietary: { category: string; count: number }[] = [];
+  if (input.attending === "yes") {
+    for (const [cat, n] of Object.entries(input.dietary || {})) {
+      if (!(config.DIETARY_CATEGORIES as readonly string[]).includes(cat)) return { ok: false, status: 400, error: `Unknown dietary option '${cat}'.` };
+      const c = Math.round(Number(n));
+      if (!Number.isFinite(c) || c < 1 || c > party) return { ok: false, status: 400, error: `${cat}: choose between 1 and ${party} ${party === 1 ? "person" : "people"}.` };
+      dietary.push({ category: cat, count: c });
+    }
+  }
+  const note = String(input.note || "").slice(0, 500).trim();
+  const summary = input.attending === "yes"
+    ? `Yes, I'll be there${plus ? ` with ${plus} guest${plus > 1 ? "s" : ""}` : ""}.${dietary.length ? ` Dietary: ${dietary.map((d) => `${d.category} x${d.count}`).join(", ")}.` : ""}${note ? ` ${note}` : ""}`
+    : `Sorry, I can't make it.${note ? ` ${note}` : ""}`;
+  const formId = `<rsvp-${globalThis.crypto.randomUUID()}@${(ctx.mail.mailer.fromAddress.split("@")[1] || "desk")}>`;
+  return db.tx(async (t) => {
+    const [g] = await t.query<GuestRow>("select * from guests where id=$1 for update", [x.g.id]);
+    const parsed = { intent: input.attending, opt_out: false, plus_ones: input.attending === "yes" ? plus : null, dietary, confidence: 1, source: "form", cleaned: summary };
+    await t.query(
+      `insert into messages (run_id, guest_id, direction, kind, to_email, from_email, subject, body_text, smtp_message_id, parsed, status, created_at)
+       values ($1,$2,'in','reply',$3,$4,$5,$6,$7,$8::text::jsonb,'received',$9)`,
+      [run.id, g.guest_id, ctx.mail.mailer.fromAddress, g.email, `${T.threadSubject(run)} (RSVP page)`, summary, formId, JSON.stringify(parsed), now]);
+    const upd: Record<string, unknown> = { replied: true, last_reply_at: now, last_reply_text: summary, intent: input.attending };
+    let action: string;
+    if (input.attending === "yes") {
+      if (g.state !== "attending") upd.clear_yes_at = now;
+      Object.assign(upd, { state: "attending", plus_ones: plus, dietary: JSON.stringify(dietary) });
+      if (!g.muted && !g.do_not_contact) {
+        const [invite] = await t.query<{ smtp_message_id: string }>("select smtp_message_id from messages where run_id=$1 and guest_id=$2 and kind='invite'", [run.id, g.guest_id]);
+        const m = T.ack(run, g, party, dietary);
+        await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "ack", dedupe: `${run.id}:${g.guest_id}:ack:${formId}`, to: g.email, subject: m.subject, text: m.text,
+          inReplyTo: invite?.smtp_message_id || null, references: invite ? [invite.smtp_message_id] : [] });
+        action = "reply sent";
+      } else action = "no reply (asked not to be emailed)";
+    } else {
+      Object.assign(upd, { state: "declined", muted: true, clear_yes_at: null, plus_ones: 0, dietary: "[]" });
+      action = "declined, never emailed again";
+    }
+    const keys = Object.keys(upd);
+    await t.query(`update guests set ${keys.map((k, i) => `${k}=$${i + 2}${k === "dietary" ? "::text::jsonb" : ""}`).join(", ")} where id=$1`, [g.id, ...keys.map((k) => upd[k])]);
+    await log(t, run.id, "reply", `${g.guest_id} via RSVP page: “${summary.slice(0, 120)}” · ${action}`, g.guest_id, now);
+    return { ok: true as const, summary };
+  });
 }

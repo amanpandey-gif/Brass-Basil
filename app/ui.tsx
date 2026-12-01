@@ -10,6 +10,7 @@ export const ist = (d: string | Date | null | undefined, withDate = false) =>
 
 export function Nav() {
   const p = usePathname() || "/";
+  if (p.startsWith("/r/")) return null; // the guest RSVP page has its own layout
   const on = (h: string) => ((h === "/" ? p === "/" : p.startsWith(h) && !p.startsWith("/events/new")) ? "on" : "");
   return (
     <nav className="nav">
