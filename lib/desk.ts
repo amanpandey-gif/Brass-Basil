@@ -32,6 +32,8 @@ const HOST_KINDS = new Set(["escalation", "final", "file_error"]);
 const PRIORITY: Record<string, number> = { file_error: 0, escalation: 1, final: 2, ack: 3, clarify: 3, note: 3, invite: 4, reminder1: 5, reminder2: 5, confirm: 6, waitlist: 6 };
 
 const num = (v: number | string) => Number(v);
+const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms))]);
 export const appBaseUrl = () =>
   (process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "http://localhost:3000")).replace(/\/$/, "");
 /** RFC 2606 / 6761 reserved names: real mail is never sent there. */
@@ -121,11 +123,11 @@ async function sendWithRetry(ctx: Ctx, m: MessageRow, html: string) {
   let lastErr: unknown;
   for (let i = 0; i < config.SEND_RETRIES; i++) {
     try {
-      await ctx.mail.mailer.send({
+      await withTimeout(ctx.mail.mailer.send({
         to: m.to_email!, subject: m.subject, text: m.body_text,
         html,
         messageId: m.smtp_message_id!, inReplyTo: m.in_reply_to, references: m.references_ids ? m.references_ids.split(" ") : undefined,
-      });
+      }), 25_000, "SMTP send");
       return;
     } catch (e) {
       lastErr = e;

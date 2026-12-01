@@ -104,6 +104,10 @@ export class GmailMailer implements Mailer {
         secure: true,
         pool: true,
         maxConnections: 3,
+        // Never let a slow SMTP server hang a serverless function.
+        connectionTimeout: 10_000,
+        greetingTimeout: 8_000,
+        socketTimeout: 20_000,
         auth: { user: this.fromAddress, pass: this.password },
       });
     }
