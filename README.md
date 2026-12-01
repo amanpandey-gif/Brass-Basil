@@ -125,8 +125,7 @@ npm run dev
 
 ## Deploy
 
-1. `node scripts/vercel-setup.mjs` creates the Vercel project, turns off deployment protection and sets the env vars from [`.env.example`](.env.example).
-2. `node scripts/setup-db.mjs` applies the schema and schedules `pg_cron`.
-3. [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) tests and deploys every push to `main`, then checks that `/api/health` reports the pushed commit.
-
-It needs these GitHub Actions secrets: `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `APP_URL` and `CRON_SECRET`.
+- **App:** Vercel's GitHub integration deploys every push to `main`. The [`deploy.yml`](.github/workflows/deploy.yml) workflow runs the tests and build, then checks that `/api/health` on the live site reports the pushed commit. With a `VERCEL_TOKEN` secret it can deploy by itself instead.
+- **Database:** in the Vercel project, open Storage → Create → Supabase. This sets `POSTGRES_URL`. On first use the app creates its tables and schedules the every-minute `pg_cron` tick by itself. `scripts/setup-db.mjs` does the same by hand.
+- **Email and AI:** add `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD` and `GEMINI_API_KEY` under Settings → Environment Variables, then redeploy.
+- **Optional:** `CRON_SECRET` signs scheduler calls; unsigned calls run a throttled tick. `ADMIN_SECRET` enables `/api/admin/*`.

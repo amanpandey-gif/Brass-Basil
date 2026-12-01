@@ -14,7 +14,49 @@ export function schemaSql(): string {
 }
 
 /** True when running without DATABASE_URL: an in-process database that resets when the server restarts. */
-export const isTemporaryDb = () => !process.env.DATABASE_URL;
+export const isTemporaryDb = () => !databaseUrl();
+
+/** DATABASE_URL, or the POSTGRES_URL that Vercel's Supabase integration sets (its non-Postgres query params removed). */
+export function databaseUrl(): string | null {
+  const raw = process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    for (const k of [...u.searchParams.keys()]) if (k !== "sslmode") u.searchParams.delete(k);
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
+/** Idempotent first-run setup on a real database: tables, then the every-minute pg_cron tick (when available). */
+async function ensureSetup(db: Db): Promise<void> {
+  await db.tx(async (t) => {
+    await t.query("select pg_advisory_xact_lock(424242)");
+    const [has] = await t.query<{ ok: boolean }>("select to_regclass('public.tick_lock') is not null as ok");
+    void has; // always re-apply: every statement is idempotent, so schema additions roll out on deploy
+    for (const stmt of SCHEMA_SQL.split(/;\s*\n/).map((x) => x.trim()).filter(Boolean)) await t.query(stmt);
+  });
+  const host = process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "");
+  if (!host) return;
+  try {
+    const [job] = await db.query<{ n: number }>("select count(*)::int as n from cron.job where jobname='basil-brass-tick'");
+    if (job?.n) return;
+  } catch {
+    try {
+      await db.query("create extension if not exists pg_cron");
+    } catch { return; /* pg_cron not available: GitHub Actions + lazy ticks still run */ }
+  }
+  try {
+    await db.query("create extension if not exists pg_net");
+    const secret = (process.env.CRON_SECRET || "").replace(/'/g, "''");
+    const cmd = `select net.http_post(url := '${host}/api/tick', headers := jsonb_build_object('x-cron-secret', '${secret}', 'content-type', 'application/json'), body := '{}'::jsonb, timeout_milliseconds := 58000)`;
+    await db.query("select cron.schedule('basil-brass-tick', '* * * * *', $1)", [cmd]);
+    await db.query("insert into event_log (type, detail) values ('setup', $1)", [`Scheduled pg_cron every minute → ${host}/api/tick`]);
+  } catch (e) {
+    await db.query("insert into event_log (type, detail) values ('setup', $1)", [`pg_cron scheduling failed: ${(e as Error).message.slice(0, 200)}`]).catch(() => {});
+  }
+}
 
 async function postgresDb(url: string): Promise<Db> {
   const { default: postgres } = await import("postgres");
@@ -56,9 +98,9 @@ export async function pgliteDb(): Promise<Db> {
 /** The app-wide database. DATABASE_URL is required in production. */
 export function getDb(): Promise<Db> {
   if (!shared) {
-    const url = process.env.DATABASE_URL;
+    const url = databaseUrl();
     // Without DATABASE_URL (local dev, or production before Supabase is connected) use an in-process Postgres.
-    shared = url ? postgresDb(url) : pgliteDb();
+    shared = url ? postgresDb(url).then(async (db) => { await ensureSetup(db); return db; }) : pgliteDb();
     shared.catch(() => { shared = null; });
   }
   return shared;
