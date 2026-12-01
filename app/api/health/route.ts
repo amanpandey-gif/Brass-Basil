@@ -35,7 +35,15 @@ export async function GET(req: Request) {
     const tasks: Promise<void>[] = [];
     if (mail.mailer instanceof GmailMailer) {
       tasks.push(ok(mail.mailer.verify(), "SMTP").then((r) => { checks.smtp = r; }));
-      if (mail.inbox instanceof GmailInbox) tasks.push(ok(mail.inbox.verify(), "IMAP").then((r) => { checks.imap = r; }));
+      if (mail.inbox instanceof GmailInbox) {
+        const inbox = mail.inbox;
+        tasks.push(ok(inbox.verify(), "IMAP").then((r) => { checks.imap = r; }));
+        // Time a real scan of the last day's sender lines (downloads nothing, marks nothing read).
+        const t0 = Date.now();
+        tasks.push(within(inbox.fetch(new Date(), 0, 500, () => false), 25_000, "IMAP scan").then(
+          (b) => { checks.imapScan = `ok: ${b.maxUid ? "scanned" : "no new mail"} in ${Date.now() - t0} ms`; },
+          (e) => { checks.imapScan = `failed after ${Date.now() - t0} ms: ${short(e)}`; }));
+      }
     } else checks.gmail = "not configured (GMAIL_ADDRESS / GMAIL_APP_PASSWORD missing)";
     if (process.env.GEMINI_API_KEY) {
       tasks.push(within(classifyReply("Yes, I'll come with my wife", { useLlm: true }), 12_000, "Gemini").then(

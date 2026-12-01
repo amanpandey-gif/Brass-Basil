@@ -140,7 +140,7 @@ export async function drain(ctx: Ctx, deadline: number): Promise<{ sent: number;
   const stats = { sent: 0, cancelled: 0, failed: 0 };
   while (Date.now() < deadline - 4000) {
     const batch = await db.query<MessageRow>(
-      `update messages set status='sending', attempts=attempts+1 where id in (
+      `update messages set status='sending', attempts=attempts+1, send_after=$1 where id in (
          select id from messages where direction='out' and status='queued' and send_after <= $1
          order by priority, created_at limit $2 for update skip locked) returning *`,
       [ctx.now(), config.SEND_BATCH],
@@ -466,13 +466,14 @@ export async function closeDue(ctx: Ctx): Promise<number> {
 
 export type TickResult = { skipped?: string; inboxError?: string; inbound?: number; reminders?: number; closed?: number; sent?: number; cancelled?: number; failed?: number; ms?: number };
 
-export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number } = {}): Promise<TickResult> {
+export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number; budgetMs?: number; skipInbox?: boolean } = {}): Promise<TickResult> {
   const { db } = ctx;
   const start = Date.now();
-  const deadline = start + config.TICK_BUDGET_MS;
+  const budget = opts.budgetMs ?? config.TICK_BUDGET_MS;
+  const deadline = start + budget;
   const now = ctx.now();
   const holder = globalThis.crypto.randomUUID();
-  const lockArgs: unknown[] = [new Date(now.getTime() + config.TICK_BUDGET_MS + 10_000), holder, now];
+  const lockArgs: unknown[] = [new Date(now.getTime() + budget + 10_000), holder, now];
   let cond = "locked_until < $3";
   if (opts.minIntervalMs) {
     cond += " and last_tick_at < $4";
@@ -482,8 +483,13 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
   if (!got.length) return { skipped: "another tick is running or ran recently" };
   const out: TickResult = {};
   try {
+    // An email whose send was cut off (function stopped mid-send) is retried after 3 minutes.
+    const stuck = await db.query<{ id: string }>(
+      "update messages set status='queued', error='retry: previous send was interrupted' where direction='out' and status='sending' and send_after < $1 and attempts < $2 returning id",
+      [new Date(now.getTime() - 3 * 60_000), config.SEND_RETRIES]);
+    if (stuck.length) await log(db, null, "send_retry", `${stuck.length} interrupted email(s) queued again.`, null, now);
     // The inbox step is capped so reminders, closing and sending always run even if Gmail IMAP is slow.
-    try {
+    if (!opts.skipInbox) try {
       out.inbound = await Promise.race([
         pollInbox(ctx),
         new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check timed out after 25s")), 25_000)),

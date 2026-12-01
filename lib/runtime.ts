@@ -20,7 +20,8 @@ export function background(p: Promise<unknown>) {
 
 /** Lazy tick: page/API reads nudge the scheduler (throttled, lock-protected). */
 export function kick() {
-  background(getCtx().then((ctx) => tick(ctx, { source: "lazy", minIntervalMs: config.LAZY_TICK_MIN_INTERVAL_MS })));
+  // Page loads run a short tick that skips the inbox, so it always finishes well inside the request's time limit.
+  background(getCtx().then((ctx) => tick(ctx, { source: "lazy", minIntervalMs: config.LAZY_TICK_MIN_INTERVAL_MS, budgetMs: 20_000, skipInbox: true })));
 }
 
 export function json(data: unknown, status = 200) {

@@ -322,3 +322,16 @@ describe("RSVP page (select options, then Send)", () => {
     expect(await submitRsvp(h.ctx, t2, { attending: "yes" })).toMatchObject({ ok: false, status: 409 });
   });
 });
+
+describe("interrupted sends", () => {
+  it("an email stuck in 'sending' (function stopped mid-send) is retried after 3 minutes", async () => {
+    const h = await Harness.create();
+    const { createRun } = await import("../lib/desk");
+    await createRun(h.ctx, xlsx({ Guests: guests(1), Event: event(60, 30, 60) }), "x.xlsx");
+    await h.db.query("update messages set status='sending', attempts=1, send_after=$1 where kind='invite'", [new Date(h.t)]);
+    await h.advance(1);
+    expect(h.mailer.sent).toHaveLength(0);
+    await h.advance(3);
+    expect(h.mailer.sent.map((m) => m.to)).toEqual(["g1@guest.test"]);
+  });
+});
