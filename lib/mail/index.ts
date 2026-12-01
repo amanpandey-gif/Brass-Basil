@@ -122,18 +122,23 @@ export class GmailMailer implements Mailer {
   }
 }
 
+/** Hard limits so a slow or refused IMAP login can never hang a scheduler run. */
+const IMAP_TIMEOUTS = { connectionTimeout: 8_000, greetingTimeout: 6_000, socketTimeout: 15_000 };
+
 export class GmailInbox implements Inbox {
   constructor(private user: string, private password: string) {}
   async verify(): Promise<void> {
     const { ImapFlow } = await import("imapflow");
-    const c = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    const c = new ImapFlow({ ...IMAP_TIMEOUTS, host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    c.on?.("error", () => {});
     await c.connect();
     await c.logout().catch(() => {});
   }
   async fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]> {
     const { ImapFlow } = await import("imapflow");
     const { simpleParser } = await import("mailparser");
-    const client = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    const client = new ImapFlow({ ...IMAP_TIMEOUTS, host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    client.on?.("error", () => {});
     const out: IncomingMail[] = [];
     await client.connect();
     try {
@@ -178,6 +183,7 @@ export class GmailInbox implements Inbox {
       }
     } finally {
       await client.logout().catch(() => {});
+      try { client.close?.(); } catch { /* already closed */ }
     }
     return out;
   }

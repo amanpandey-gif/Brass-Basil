@@ -53,6 +53,13 @@ export async function GET(req: Request) {
     })(), 12_000, "scheduler check").catch((e) => { checks.scheduler = `failed: ${short(e)}`; }));
     await Promise.all(tasks);
     body.checks = checks;
+    try {
+      const d = await getDb();
+      const [e] = await d.query<{ at: Date; detail: string }>("select at, detail from event_log where type='inbox_error' order by at desc limit 1");
+      const [t] = await d.query<{ last_tick_at: Date }>("select last_tick_at from tick_lock where id=1");
+      body.lastTickAt = t?.last_tick_at ?? null;
+      body.lastInboxError = e ? `${new Date(e.at).toISOString()} ${e.detail}` : null;
+    } catch { /* no database */ }
     // Names only (never values) of configuration variables present, to diagnose setup.
     body.envNames = Object.keys(process.env).filter((k) => /POSTGRES|DATABASE|SUPABASE|GMAIL|GEMINI|MAIL|SMTP|CRON|ADMIN/i.test(k)).sort();
     body.environment = process.env.VERCEL_ENV || "local";

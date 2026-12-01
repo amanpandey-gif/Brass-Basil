@@ -246,3 +246,17 @@ describe("live-mail safety", () => {
     expect(skipped.length).toBeGreaterThan(0);
   });
 });
+
+describe("inbox outage", () => {
+  it("a hanging IMAP inbox does not block reminders or the final report", async () => {
+    const h = await Harness.create();
+    h.ctx.mail = { ...h.ctx.mail, inbox: { fetch: () => new Promise(() => {}) } };
+    await h.upload({ Guests: guests(1), Event: event(60, 1, 2) });
+    await h.advance(1);
+    await h.advance(1);
+    expect(h.sentTo("g1@guest.test").filter((m) => /nudge/.test(m.text))).toHaveLength(1);
+    expect(h.finalReport()).toHaveLength(1);
+    const errs = await h.db.query("select 1 from event_log where type='inbox_error'");
+    expect(errs.length).toBeGreaterThan(0);
+  }, 120_000);
+});

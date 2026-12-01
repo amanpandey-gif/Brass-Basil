@@ -451,7 +451,7 @@ export async function closeDue(ctx: Ctx): Promise<number> {
 
 // ======================= Tick =======================
 
-export type TickResult = { skipped?: string; inbound?: number; reminders?: number; closed?: number; sent?: number; cancelled?: number; failed?: number; ms?: number };
+export type TickResult = { skipped?: string; inboxError?: string; inbound?: number; reminders?: number; closed?: number; sent?: number; cancelled?: number; failed?: number; ms?: number };
 
 export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number } = {}): Promise<TickResult> {
   const { db } = ctx;
@@ -469,7 +469,16 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
   if (!got.length) return { skipped: "another tick is running or ran recently" };
   const out: TickResult = {};
   try {
-    try { out.inbound = await pollInbox(ctx); } catch (e) { await log(db, null, "inbox_error", (e as Error).message.slice(0, 300)); }
+    // The inbox step is capped so reminders, closing and sending always run even if Gmail IMAP is slow.
+    try {
+      out.inbound = await Promise.race([
+        pollInbox(ctx),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check timed out after 20s")), 20_000)),
+      ]);
+    } catch (e) {
+      out.inboxError = (e as Error).message.slice(0, 300);
+      await log(db, null, "inbox_error", out.inboxError).catch(() => {});
+    }
     out.reminders = await scheduleReminders(ctx);
     out.closed = await closeDue(ctx);
     Object.assign(out, await drain(ctx, deadline));
