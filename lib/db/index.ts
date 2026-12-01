@@ -18,7 +18,10 @@ export const isTemporaryDb = () => !databaseUrl();
 
 /** DATABASE_URL, or the POSTGRES_URL that Vercel's Supabase integration sets (its non-Postgres query params removed). */
 export function databaseUrl(): string | null {
-  const raw = process.env.DATABASE_URL || process.env.POSTGRES_URL || "";
+  const env = process.env;
+  // Vercel's Supabase integration may add a custom prefix (e.g. STORAGE_POSTGRES_URL); prefer pooled URLs.
+  const prefixed = Object.keys(env).filter((k) => /(^|_)POSTGRES_URL$/.test(k) || /(^|_)DATABASE_URL$/.test(k)).sort();
+  const raw = env.DATABASE_URL || env.POSTGRES_URL || (prefixed[0] ? env[prefixed[0]] : "") || "";
   if (!raw) return null;
   try {
     const u = new URL(raw);

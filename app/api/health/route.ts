@@ -45,6 +45,9 @@ export async function GET(req: Request) {
       checks.scheduler = isTemporaryDb() ? "no database" : "pg_cron not available (GitHub Actions + page-load ticks only)";
     }
     body.checks = checks;
+    // Names only (never values) of configuration variables present, to diagnose setup.
+    body.envNames = Object.keys(process.env).filter((k) => /POSTGRES|DATABASE|SUPABASE|GMAIL|GEMINI|MAIL|SMTP|CRON|ADMIN/i.test(k)).sort();
+    body.environment = process.env.VERCEL_ENV || "local";
   }
   return Response.json(body, { headers: { "Cache-Control": "no-store" } });
 }
