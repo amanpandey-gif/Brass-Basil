@@ -115,13 +115,13 @@ export async function createRun(ctx: Ctx, bytes: Uint8Array | null, fileName = "
 
 // ======================= Sending (outbox drain) =======================
 
-async function sendWithRetry(ctx: Ctx, m: MessageRow) {
+async function sendWithRetry(ctx: Ctx, m: MessageRow, html: string) {
   let lastErr: unknown;
   for (let i = 0; i < config.SEND_RETRIES; i++) {
     try {
       await ctx.mail.mailer.send({
         to: m.to_email!, subject: m.subject, text: m.body_text,
-        html: m.kind === "final" ? T.reportHtml(m.body_text) : T.toHtml(m.body_text),
+        html,
         messageId: m.smtp_message_id!, inReplyTo: m.in_reply_to, references: m.references_ids ? m.references_ids.split(" ") : undefined,
       });
       return;
@@ -166,11 +166,14 @@ async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled
     await db.query("update messages set status='cancelled', error=$2 where id=$1", [m.id, why]);
     stats.cancelled++;
   };
+  let html = T.plainHtml(m.kind === "file_error" ? "Guest list problem" : "Basil & Brass Events", m.subject.replace(/^\[[^\]]*\]\s*/, ""), m.body_text);
   if (m.run_id) {
     const [run] = await db.query<RunRow>("select * from runs where id=$1", [m.run_id]);
     if (!run || run.status === "superseded") return cancel("run superseded");
+    const [gr] = m.guest_id ? await db.query<GuestRow>("select * from guests where run_id=$1 and guest_id=$2", [m.run_id, m.guest_id]) : [];
+    try { html = T.renderHtml(m.kind, run, gr || null, m.body_text, ctx.mail.mailer.fromAddress); } catch { /* keep the plain layout */ }
     if (m.guest_id && !HOST_KINDS.has(m.kind)) {
-      const [g] = await db.query<GuestRow>("select * from guests where run_id=$1 and guest_id=$2", [m.run_id, m.guest_id]);
+      const g = gr;
       if (!g) return cancel("guest not found");
       if (g.muted || g.do_not_contact) return cancel("guest declined or asked not to be contacted");
       if (g.bounced) return cancel("guest address bounced");
@@ -185,7 +188,7 @@ async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled
     return;
   }
   try {
-    await sendWithRetry(ctx, m);
+    await sendWithRetry(ctx, m, html);
     await db.query("update messages set status='sent', sent_at=$2, error=null where id=$1", [m.id, ctx.now()]);
     stats.sent++;
     await log(db, m.run_id, "sent", `${m.kind} → ${m.to_email}: ${m.subject}`, m.guest_id, ctx.now());

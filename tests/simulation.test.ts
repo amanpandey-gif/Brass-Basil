@@ -261,3 +261,23 @@ describe("inbox outage", () => {
     expect(errs.length).toBeGreaterThan(0);
   }, 120_000);
 });
+
+describe("designed emails", () => {
+  it("guest emails carry the designed HTML with one-tap reply buttons; plain text and subjects unchanged", async () => {
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(1), Event: event(60, 1, 3) });
+    const inv = h.sentTo("g1@guest.test")[0];
+    expect(inv.subject).toBe("[EV-01] You're invited: Annual Client Dinner");
+    expect(inv.text).toMatch(/^Hi Guest,/);
+    expect(inv.html).toContain("Will you be joining us?");
+    expect(inv.html).toContain("mailto:desk@basil-brass.test?subject=Re%3A%20%5BEV-01%5D%20You're%20invited");
+    expect(inv.html).toContain("Also tell us");
+    await h.advance(2);
+    expect(h.sentTo("g1@guest.test")[2].html).toContain("Reminder 2 of 2");
+    await h.advance(2);
+    const final = h.mailer.sent.find((m) => /Final headcount/.test(m.subject))!;
+    expect(final.text).toBe("G001 | NO_REPLY | 0\n\nTotal headcount: 0\n\nDietary requirements:\nNone");
+    expect(final.html).toContain("G001 | NO_REPLY | 0");
+    expect(final.html).not.toContain("on the guest list");
+  });
+});
