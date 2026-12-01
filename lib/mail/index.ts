@@ -103,6 +103,9 @@ export class GmailMailer implements Mailer {
     }
     return this.transport;
   }
+  async verify(): Promise<void> {
+    await (await this.t()).verify();
+  }
   async send(m: OutgoingMail) {
     const t = await this.t();
     await t.sendMail({
@@ -121,6 +124,12 @@ export class GmailMailer implements Mailer {
 
 export class GmailInbox implements Inbox {
   constructor(private user: string, private password: string) {}
+  async verify(): Promise<void> {
+    const { ImapFlow } = await import("imapflow");
+    const c = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    await c.connect();
+    await c.logout().catch(() => {});
+  }
   async fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]> {
     const { ImapFlow } = await import("imapflow");
     const { simpleParser } = await import("mailparser");
