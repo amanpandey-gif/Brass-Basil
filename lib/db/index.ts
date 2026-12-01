@@ -32,14 +32,42 @@ export function databaseUrl(): string | null {
   }
 }
 
-/** Idempotent first-run setup on a real database: tables, then the every-minute pg_cron tick (when available). */
+/** Clears database sessions abandoned mid-transaction (e.g. a serverless function frozen by its time limit). */
+async function clearAbandonedSessions(db: Db): Promise<void> {
+  try {
+    await db.query(
+      `select pg_terminate_backend(pid) from pg_stat_activity
+       where datname = current_database() and pid <> pg_backend_pid() and usename = current_user
+         and ((state like 'idle in transaction%' and state_change < now() - interval '90 seconds')
+           or (state = 'active' and wait_event_type = 'Lock' and query_start < now() - interval '2 minutes'))`);
+  } catch { /* no permission: the per-transaction idle timeout still applies */ }
+}
+
+/** What the schema must contain; setup runs only if something is missing, and never waits on a lock. */
+async function schemaComplete(db: Db): Promise<boolean> {
+  const [r] = await db.query<{ ok: boolean }>(
+    `select to_regclass('public.tick_lock') is not null and to_regclass('public.rejected_uploads') is not null
+       and to_regclass('public.guests_rsvp_token_idx') is not null
+       and exists (select 1 from information_schema.columns where table_name='guests' and column_name='rsvp_token') as ok`);
+  return !!r?.ok;
+}
+
+/** First-run / upgrade setup on a real database: tables, then the every-minute pg_cron tick (when available). */
 async function ensureSetup(db: Db): Promise<void> {
-  await db.tx(async (t) => {
-    await t.query("select pg_advisory_xact_lock(424242)");
-    const [has] = await t.query<{ ok: boolean }>("select to_regclass('public.tick_lock') is not null as ok");
-    void has; // always re-apply: every statement is idempotent, so schema additions roll out on deploy
-    for (const stmt of SCHEMA_SQL.split(/;\s*\n/).map((x) => x.trim()).filter(Boolean)) await t.query(stmt);
-  });
+  await clearAbandonedSessions(db);
+  if (!(await schemaComplete(db))) {
+    try {
+      await db.tx(async (t) => {
+        // Never queue behind other sessions: give up fast and let the next cold start retry.
+        await t.query("select set_config('lock_timeout', '3000', true)");
+        const [got] = await t.query<{ ok: boolean }>("select pg_try_advisory_xact_lock(424242) as ok");
+        if (!got?.ok) return;
+        for (const stmt of SCHEMA_SQL.split(/;\s*\n/).map((x) => x.trim()).filter(Boolean)) await t.query(stmt);
+      });
+    } catch (e) {
+      console.error("[setup] schema upgrade skipped:", (e as Error).message);
+    }
+  }
   const host = process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "");
   if (!host) return;
   try {
@@ -72,7 +100,13 @@ async function postgresDb(url: string): Promise<Db> {
     },
     tx<T>(fn: (db: Db) => Promise<T>) {
       if (!root) return fn(wrap(s, false));
-      return sql.begin((t) => fn(wrap(t as unknown as Runner, false))) as Promise<T>;
+      return sql.begin(async (t) => {
+        // Limits that last only for this transaction (they work through Supabase's transaction pooler):
+        // a frozen function can never hold locks for long, and nothing waits on a lock forever.
+        await (t as unknown as Runner).unsafe(
+          "select set_config('idle_in_transaction_session_timeout','30000',true), set_config('lock_timeout','10000',true), set_config('statement_timeout','25000',true)");
+        return fn(wrap(t as unknown as Runner, false));
+      }) as Promise<T>;
     },
     close: () => sql.end({ timeout: 5 }),
   });
@@ -103,7 +137,13 @@ export function getDb(): Promise<Db> {
   if (!shared) {
     const url = databaseUrl();
     // Without DATABASE_URL (local dev, or production before Supabase is connected) use an in-process Postgres.
-    shared = url ? postgresDb(url).then(async (db) => { await ensureSetup(db); return db; }) : pgliteDb();
+    shared = url
+      ? postgresDb(url).then(async (db) => {
+          // Setup must never hold up requests: after 8 s the app carries on and setup finishes (or retries) later.
+          await Promise.race([ensureSetup(db).catch((e) => console.error("[setup]", e)), new Promise((r) => setTimeout(r, 8000))]);
+          return db;
+        })
+      : pgliteDb();
     shared.catch(() => { shared = null; });
   }
   return shared;
