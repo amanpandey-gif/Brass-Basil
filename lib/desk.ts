@@ -358,9 +358,16 @@ async function pollInbox(ctx: Ctx): Promise<number> {
     "select min(started_at) as since from runs where status='active' or (status='closed' and closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
   if (!r?.since) return 0;
   const [lock] = await db.query<{ last_imap_uid: string | number }>("select last_imap_uid from tick_lock where id=1");
-  const msgs = await mail.inbox.fetch(new Date(r.since), Number(lock?.last_imap_uid || 0), 100);
+  const tags = await db.query<{ event_id: string }>(
+    "select distinct event_id from runs where status='active' or (status='closed' and closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
+  const tagSet = tags.map((t) => `[${t.event_id.toLowerCase()}]`);
+  const emails = await db.query<{ email: string }>(
+    "select distinct g.email from guests g join runs r on r.id=g.run_id where r.status='active' or (r.status='closed' and r.closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
+  const guestSet = new Set(emails.map((e) => e.email));
+  const own = mail.mailer.fromAddress.toLowerCase();
+  const batch = await mail.inbox.fetch(new Date(r.since), Number(lock?.last_imap_uid || 0), 200, (from, subject) => from !== own && (guestSet.has(from) || tagSet.some((t) => subject.toLowerCase().includes(t))));
   let n = 0;
-  for (const m of msgs) {
+  for (const m of batch.messages) {
     try {
       await handleInbound(ctx, m);
       n++;
@@ -369,6 +376,7 @@ async function pollInbox(ctx: Ctx): Promise<number> {
     }
     await db.query("update tick_lock set last_imap_uid=greatest(last_imap_uid,$1) where id=1", [m.uid]);
   }
+  await db.query("update tick_lock set last_imap_uid=greatest(last_imap_uid,$1) where id=1", [batch.maxUid]);
   return n;
 }
 
@@ -473,7 +481,7 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
     try {
       out.inbound = await Promise.race([
         pollInbox(ctx),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check timed out after 20s")), 20_000)),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check timed out after 25s")), 25_000)),
       ]);
     } catch (e) {
       out.inboxError = (e as Error).message.slice(0, 300);

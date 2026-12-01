@@ -29,9 +29,14 @@ export interface Mailer {
   send(mail: OutgoingMail): Promise<void>;
 }
 
+export type InboxBatch = { messages: IncomingMail[]; maxUid: number };
+
 export interface Inbox {
-  /** Fetch messages with UID greater than `afterUid`, received on/after `since`. */
-  fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]>;
+  /**
+   * New messages (UID > afterUid, received on/after `since`). Only messages whose sender passes `wanted`
+   * (guests of open events, bounces) are downloaded in full; `maxUid` covers everything looked at.
+   */
+  fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean): Promise<InboxBatch>;
 }
 
 export function domainOf(addr: string): string {
@@ -79,8 +84,9 @@ export class FakeInbox implements Inbox {
     this.messages.push(full);
     return full;
   }
-  async fetch(_since: Date, afterUid: number, limit: number) {
-    return this.messages.filter((m) => m.uid > afterUid).slice(0, limit);
+  async fetch(_since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean): Promise<InboxBatch> {
+    const batch = this.messages.filter((m) => m.uid > afterUid).slice(0, limit);
+    return { messages: batch.filter((m) => !wanted || m.isBounce || /mailer-daemon|postmaster/i.test(m.from) || wanted(m.from, m.subject)), maxUid: batch.reduce((a, m) => Math.max(a, m.uid), afterUid) };
   }
 }
 
@@ -134,49 +140,53 @@ export class GmailInbox implements Inbox {
     await c.connect();
     await c.logout().catch(() => {});
   }
-  async fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]> {
+  async fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean): Promise<InboxBatch> {
     const { ImapFlow } = await import("imapflow");
     const { simpleParser } = await import("mailparser");
     const client = new ImapFlow({ ...IMAP_TIMEOUTS, host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
     client.on?.("error", () => {});
     const out: IncomingMail[] = [];
+    let maxUid = afterUid;
     await client.connect();
     try {
       const lock = await client.getMailboxLock("INBOX");
       try {
         const sinceDay = new Date(since.getTime() - 24 * 3600 * 1000);
-        const uids: number[] = ((await client.search({ since: sinceDay }, { uid: true })) || []) as number[];
-        const wanted = uids.filter((u) => u > afterUid).sort((a, b) => a - b).slice(0, limit);
-        if (wanted.length) {
-          for await (const msg of client.fetch(wanted.join(","), { uid: true, source: true, envelope: true }, { uid: true })) {
-            try {
-              const p = await simpleParser(msg.source as Buffer);
-              const fromAddr = (p.from?.value?.[0]?.address || "").toLowerCase();
-              const refs = Array.isArray(p.references) ? p.references : p.references ? [p.references] : [];
-              const ct = String(p.headers.get("content-type") && (p.headers.get("content-type") as { value?: string }).value || "");
-              const isBounce = /mailer-daemon|postmaster/i.test(fromAddr) || /multipart\/report/i.test(ct) || /delivery status notification/i.test(p.subject || "");
-              const text = p.text || (typeof p.html === "string" ? p.html.replace(/<[^>]+>/g, " ") : "") || "";
-              const bounced = isBounce ? Array.from(new Set((text.match(/[\w.+-]+@[\w-]+\.[\w.-]+/g) || []).map((s) => s.toLowerCase()))) : [];
-              out.push({
-                uid: msg.uid,
-                messageId: p.messageId || `<uid-${msg.uid}@imap>`,
-                from: fromAddr,
-                fromName: p.from?.value?.[0]?.name,
-                to: (Array.isArray(p.to) ? p.to : p.to ? [p.to] : []).flatMap((a) => a.value.map((v) => (v.address || "").toLowerCase())),
-                subject: p.subject || "",
-                text,
-                inReplyTo: p.inReplyTo || null,
-                references: refs,
-                date: p.date || new Date(),
-                isBounce,
-                autoSubmitted: (p.headers.get("auto-submitted") as string) || null,
-                bouncedRecipients: bounced,
-              });
-            } catch {
-              out.push({ uid: msg.uid, messageId: `<uid-${msg.uid}@imap>`, from: "", to: [], subject: "", text: "", references: [], date: new Date(), isBounce: false, bouncedRecipients: [] });
-            }
+        const uids: number[] = ((await client.search({ since: sinceDay, uid: `${afterUid + 1}:*` }, { uid: true })) || []) as number[];
+        const fresh = uids.filter((u) => u > afterUid).sort((a, b) => a - b).slice(0, limit);
+        if (fresh.length) {
+          // 1) Cheap pass: sender only. Personal mail is skipped without downloading or marking it read.
+          const keep: number[] = [];
+          for await (const msg of client.fetch(fresh.join(","), { uid: true, envelope: true }, { uid: true })) {
+            const env = msg.envelope as { from?: { address?: string }[]; subject?: string } | undefined;
+            const from = (env?.from?.[0]?.address || "").toLowerCase();
+            const bounce = /mailer-daemon|postmaster/i.test(from) || /delivery status notification|undeliverable|returned mail/i.test(env?.subject || "");
+            if (!wanted || bounce || wanted(from, env?.subject || "")) keep.push(msg.uid);
+            maxUid = Math.max(maxUid, msg.uid);
           }
-          await client.messageFlagsAdd(wanted.join(","), ["\\Seen"], { uid: true }).catch(() => {});
+          // 2) Full download only for guest replies and bounces.
+          if (keep.length) {
+            for await (const msg of client.fetch(keep.join(","), { uid: true, source: true }, { uid: true })) {
+              try {
+                const p = await simpleParser(msg.source as Buffer);
+                const fromAddr = (p.from?.value?.[0]?.address || "").toLowerCase();
+                const refs = Array.isArray(p.references) ? p.references : p.references ? [p.references] : [];
+                const ct = String(p.headers.get("content-type") && (p.headers.get("content-type") as { value?: string }).value || "");
+                const isBounce = /mailer-daemon|postmaster/i.test(fromAddr) || /multipart\/report/i.test(ct) || /delivery status notification/i.test(p.subject || "");
+                const text = p.text || (typeof p.html === "string" ? p.html.replace(/<[^>]+>/g, " ") : "") || "";
+                const bounced = isBounce ? Array.from(new Set((text.match(/[\w.+-]+@[\w-]+\.[\w.-]+/g) || []).map((x) => x.toLowerCase()))) : [];
+                out.push({
+                  uid: msg.uid, messageId: p.messageId || `<uid-${msg.uid}@imap>`, from: fromAddr, fromName: p.from?.value?.[0]?.name,
+                  to: (Array.isArray(p.to) ? p.to : p.to ? [p.to] : []).flatMap((a) => a.value.map((v) => (v.address || "").toLowerCase())),
+                  subject: p.subject || "", text, inReplyTo: p.inReplyTo || null, references: refs, date: p.date || new Date(),
+                  isBounce, autoSubmitted: (p.headers.get("auto-submitted") as string) || null, bouncedRecipients: bounced,
+                });
+              } catch {
+                out.push({ uid: msg.uid, messageId: `<uid-${msg.uid}@imap>`, from: "", to: [], subject: "", text: "", references: [], date: new Date(), isBounce: false, bouncedRecipients: [] });
+              }
+            }
+            await client.messageFlagsAdd(keep.join(","), ["\\Seen"], { uid: true }).catch(() => {});
+          }
         }
       } finally {
         lock.release();
@@ -185,7 +195,7 @@ export class GmailInbox implements Inbox {
       await client.logout().catch(() => {});
       try { client.close?.(); } catch { /* already closed */ }
     }
-    return out;
+    return { messages: out, maxUid };
   }
 }
 

@@ -137,7 +137,8 @@ describe("full event simulation (fake clock + fake mail + real Postgres via PGli
     const h = await Harness.create();
     await h.upload({ Guests: guests(3), Event: event(60, 10, 30) });
     await h.advance(1);
-    h.inbox.push({ from: "stranger@else.test", text: "yes!" });
+    h.inbox.push({ from: "stranger@else.test", text: "yes!", subject: "Re: [EV-01] You're invited: Annual Client Dinner" });
+    h.inbox.push({ from: "newsletter@shop.test", text: "50% off", subject: "Big sale" }); // personal mail: never downloaded
     h.reply("g1@guest.test", "I am out of the office until Monday with limited access to email.", { subject: "Automatic reply: [EV-01] You're invited" });
     h.reply("g2@guest.test", "");
     h.inbox.push({ from: "mailer-daemon@googlemail.com", text: "Delivery to g3@guest.test failed permanently.", isBounce: true, bouncedRecipients: ["g3@guest.test"] });
