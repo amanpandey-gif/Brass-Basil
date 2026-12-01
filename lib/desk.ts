@@ -1,0 +1,537 @@
+import { classifyReply, isAutoReply, type Classification } from "./classify";
+import { config } from "./config";
+import type { Db } from "./db";
+import * as T from "./emails";
+import { newMessageId, type IncomingMail, type MailSetup } from "./mail";
+import { formatReport, seat, type SeatGuest } from "./seating";
+import { validateWorkbook, type FileError, type ValidationResult } from "./validate";
+
+export type Ctx = { db: Db; mail: MailSetup; now: () => Date; useLlm?: boolean };
+
+export type RunRow = {
+  id: string; event_id: string; event_name: string; capacity: number; host_email: string;
+  gap_min: number | string; window_min: number | string; started_at: Date; closes_at: Date;
+  status: "active" | "closed" | "superseded"; closed_at: Date | null; report_text: string | null;
+  warnings: string[]; file_name: string | null; created_at: Date;
+};
+export type GuestRow = {
+  id: string; run_id: string; guest_id: string; name: string; email: string; vip: boolean; row_order: number;
+  state: SeatGuest["state"]; intent: string | null; plus_ones: number; dietary: { category: string; count: number }[];
+  do_not_contact: boolean; muted: boolean; replied: boolean; clarify_sent_at: Date | null; clear_yes_at: Date | null;
+  last_reply_at: Date | null; last_reply_text: string | null; final_status: string | null; final_seats: number | null;
+  reminders_sent: number; bounced: boolean;
+};
+export type MessageRow = {
+  id: string; run_id: string | null; guest_id: string | null; direction: "out" | "in"; kind: string; dedupe_key: string | null;
+  to_email: string | null; from_email: string | null; subject: string; body_text: string; smtp_message_id: string | null;
+  in_reply_to: string | null; references_ids: string | null; parsed: unknown; status: string; priority: number; attempts: number;
+  error: string | null; send_after: Date; created_at: Date; sent_at: Date | null;
+};
+
+const HOST_KINDS = new Set(["escalation", "final", "file_error"]);
+const PRIORITY: Record<string, number> = { file_error: 0, escalation: 1, final: 2, ack: 3, clarify: 3, note: 3, invite: 4, reminder1: 5, reminder2: 5, confirm: 6, waitlist: 6 };
+
+const num = (v: number | string) => Number(v);
+/** RFC 2606 / 6761 reserved names: real mail is never sent there. */
+export const isReservedDomain = (email: string) =>
+  /@(?:[^@]+\.)?(example\.(com|net|org)|[^@]+\.(test|example|invalid|localhost))$/i.test(email.trim());
+const addMin = (d: Date, m: number) => new Date(d.getTime() + m * 60_000);
+
+export async function log(db: Db, runId: string | null, type: string, detail: string, guestId: string | null = null, at?: Date) {
+  await db.query("insert into event_log (run_id, guest_id, type, detail, at) values ($1,$2,$3,$4,$5)", [runId, guestId, type, detail, at ?? new Date()]);
+}
+
+type Enqueue = {
+  runId: string | null; guestId: string | null; kind: string; dedupe: string; to: string; subject: string; text: string;
+  inReplyTo?: string | null; references?: string[]; messageId?: string; sendAfter?: Date;
+};
+async function enqueue(ctx: Ctx, db: Db, e: Enqueue): Promise<boolean> {
+  const rows = await db.query(
+    `insert into messages (run_id, guest_id, direction, kind, dedupe_key, to_email, from_email, subject, body_text, smtp_message_id, in_reply_to, references_ids, priority, send_after, created_at)
+     values ($1,$2,'out',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict (dedupe_key) do nothing returning id`,
+    [e.runId, e.guestId, e.kind, e.dedupe, e.to, ctx.mail.mailer.fromAddress, e.subject, e.text, e.messageId || newMessageId(ctx.mail.mailer.fromAddress),
+     e.inReplyTo || null, (e.references || []).join(" ") || null, PRIORITY[e.kind] ?? 5, e.sendAfter || ctx.now(), ctx.now()],
+  );
+  return rows.length > 0;
+}
+
+// ======================= Upload =======================
+
+export type CreateResult =
+  | { ok: true; run: RunRow; guests: number; warnings: string[]; validation: ValidationResult }
+  | { ok: false; errors: FileError[]; warnings: string[]; validation: ValidationResult; hostEmailed: boolean; rejectionId: string };
+
+export async function createRun(ctx: Ctx, bytes: Uint8Array | null, fileName = "upload.xlsx"): Promise<CreateResult> {
+  const v = validateWorkbook(bytes);
+  const { db } = ctx;
+  const now = ctx.now();
+  if (!v.ok) {
+    const [rej] = await db.query<{ id: string }>(
+      "insert into rejected_uploads (event_id, event_name, host_email, file_name, errors, warnings, created_at) values ($1,$2,$3,$4,$5::text::jsonb,$6::text::jsonb,$7) returning id",
+      [v.event.event_id || null, v.event.event_name || null, v.event.host_email || null, fileName, JSON.stringify(v.errors), JSON.stringify(v.warnings), now],
+    );
+    const hostOk = !!v.event.host_email && !v.errors.some((e) => e.field === "host_email");
+    if (hostOk) {
+      const m = T.fileProblem(v.event.event_id, v.errors);
+      await enqueue(ctx, db, { runId: null, guestId: null, kind: "file_error", dedupe: `file_error:${rej.id}`, to: v.event.host_email!, subject: m.subject, text: m.text });
+    }
+    await log(db, null, "file_blocked", `${fileName}: ${v.errors.length} problem(s); 0 guests emailed${hostOk ? "; host told by email" : ""}`, null, now);
+    return { ok: false, errors: v.errors, warnings: v.warnings, validation: v, hostEmailed: hostOk, rejectionId: rej.id };
+  }
+
+  const ev = v.event as Required<typeof v.event>;
+  const run = await db.tx(async (t) => {
+    // Re-upload of the same event_id: supersede older active runs and stop their emails.
+    const old = await t.query<{ id: string }>("update runs set status='superseded' where event_id=$1 and status='active' returning id", [ev.event_id]);
+    for (const o of old) {
+      await t.query("update messages set status='cancelled', error='run superseded' where run_id=$1 and direction='out' and status='queued'", [o.id]);
+      await log(t, o.id, "superseded", `Replaced by a new upload of ${ev.event_id}; its emails were stopped.`, null, now);
+    }
+    const [r] = await t.query<RunRow>(
+      `insert into runs (event_id, event_name, capacity, host_email, gap_min, window_min, started_at, closes_at, warnings, file_name, created_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10,$7) returning *`,
+      [ev.event_id, ev.event_name || "", ev.venue_capacity, ev.host_email, ev.reminder_gap_minutes, ev.rsvp_window_minutes, now, addMin(now, ev.rsvp_window_minutes), JSON.stringify(v.warnings), fileName],
+    );
+    for (let i = 0; i < v.guests.length; i += 200) {
+      const chunk = v.guests.slice(i, i + 200);
+      const params: unknown[] = [];
+      const values = chunk.map((g, j) => {
+        params.push(r.id, g.guest_id, g.name, g.email.toLowerCase(), g.vip, i + j);
+        const b = j * 6;
+        return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6})`;
+      });
+      await t.query(`insert into guests (run_id, guest_id, name, email, vip, row_order) values ${values.join(",")}`, params);
+    }
+    for (const g of v.guests) {
+      const m = T.invite(r, g);
+      await enqueue(ctx, t, { runId: r.id, guestId: g.guest_id, kind: "invite", dedupe: `${r.id}:${g.guest_id}:invite`, to: g.email.toLowerCase(), subject: m.subject, text: m.text });
+    }
+    await log(t, r.id, "upload", `${fileName}: ${v.guests.length} guests, ${ev.venue_capacity} seats. Invitations queued; RSVPs close at ${T.istTime(r.closes_at)} IST.`, null, now);
+    for (const w of v.warnings) await log(t, r.id, "warning", w, null, now);
+    return r;
+  });
+  return { ok: true, run, guests: v.guests.length, warnings: v.warnings, validation: v };
+}
+
+// ======================= Sending (outbox drain) =======================
+
+async function sendWithRetry(ctx: Ctx, m: MessageRow) {
+  let lastErr: unknown;
+  for (let i = 0; i < config.SEND_RETRIES; i++) {
+    try {
+      await ctx.mail.mailer.send({
+        to: m.to_email!, subject: m.subject, text: m.body_text,
+        html: m.kind === "final" ? T.reportHtml(m.body_text) : T.toHtml(m.body_text),
+        messageId: m.smtp_message_id!, inReplyTo: m.in_reply_to, references: m.references_ids ? m.references_ids.split(" ") : undefined,
+      });
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (i < config.SEND_RETRIES - 1) await new Promise((r) => setTimeout(r, 300 * 3 ** i));
+    }
+  }
+  throw lastErr;
+}
+
+export async function drain(ctx: Ctx, deadline: number): Promise<{ sent: number; cancelled: number; failed: number }> {
+  const { db } = ctx;
+  const stats = { sent: 0, cancelled: 0, failed: 0 };
+  while (Date.now() < deadline - 4000) {
+    const batch = await db.query<MessageRow>(
+      `update messages set status='sending', attempts=attempts+1 where id in (
+         select id from messages where direction='out' and status='queued' and send_after <= $1
+         order by priority, created_at limit $2 for update skip locked) returning *`,
+      [ctx.now(), config.SEND_BATCH],
+    );
+    if (!batch.length) break;
+    batch.sort((a, b) => a.priority - b.priority || +new Date(a.created_at) - +new Date(b.created_at));
+    // Host emails strictly in order (escalations before the final report); guest emails 3 at a time.
+    const host = batch.filter((m) => HOST_KINDS.has(m.kind));
+    const rest = batch.filter((m) => !HOST_KINDS.has(m.kind));
+    for (const m of host) await sendOne(ctx, m, stats);
+    for (let i = 0; i < rest.length; i += 3) {
+      if (Date.now() > deadline - 3000) {
+        await db.query("update messages set status='queued' where id = any($1::uuid[])", [rest.slice(i).map((m) => m.id)]);
+        return stats;
+      }
+      await Promise.all(rest.slice(i, i + 3).map((m) => sendOne(ctx, m, stats)));
+    }
+  }
+  return stats;
+}
+
+async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled: number; failed: number }) {
+  const { db } = ctx;
+  const cancel = async (why: string) => {
+    await db.query("update messages set status='cancelled', error=$2 where id=$1", [m.id, why]);
+    stats.cancelled++;
+  };
+  if (m.run_id) {
+    const [run] = await db.query<RunRow>("select * from runs where id=$1", [m.run_id]);
+    if (!run || run.status === "superseded") return cancel("run superseded");
+    if (m.guest_id && !HOST_KINDS.has(m.kind)) {
+      const [g] = await db.query<GuestRow>("select * from guests where run_id=$1 and guest_id=$2", [m.run_id, m.guest_id]);
+      if (!g) return cancel("guest not found");
+      if (g.muted || g.do_not_contact) return cancel("guest declined or asked not to be contacted");
+      if (g.bounced) return cancel("guest address bounced");
+      if (/^reminder/.test(m.kind) && g.replied) return cancel("guest replied before the reminder went out");
+      if (["invite", "reminder1", "reminder2", "ack", "clarify", "note"].includes(m.kind) && run.status !== "active") return cancel("RSVP window already closed");
+    }
+  }
+  if (ctx.mail.live && m.to_email && isReservedDomain(m.to_email)) {
+    await db.query("update messages set status='skipped', error=$2 where id=$1", [m.id, "reserved test domain: never sent"]);
+    stats.cancelled++;
+    await log(db, m.run_id, "skipped", `${m.kind} → ${m.to_email}: not sent (example/test domain)`, m.guest_id, ctx.now());
+    return;
+  }
+  try {
+    await sendWithRetry(ctx, m);
+    await db.query("update messages set status='sent', sent_at=$2, error=null where id=$1", [m.id, ctx.now()]);
+    stats.sent++;
+    await log(db, m.run_id, "sent", `${m.kind} → ${m.to_email}: ${m.subject}`, m.guest_id, ctx.now());
+  } catch (e) {
+    const msg = (e as Error).message?.slice(0, 300) || "send failed";
+    const retry = m.attempts < config.SEND_RETRIES;
+    await db.query("update messages set status=$2, error=$3, send_after=$4 where id=$1", [m.id, retry ? "queued" : "failed", msg, addMin(ctx.now(), 1)]);
+    stats.failed++;
+    await log(db, m.run_id, "send_failed", `${m.kind} → ${m.to_email}: ${msg}${retry ? " (will retry)" : ""}`, m.guest_id, ctx.now());
+  }
+}
+
+// ======================= Inbound replies =======================
+
+async function routeReply(ctx: Ctx, mail: IncomingMail): Promise<{ run: RunRow; guest: GuestRow } | null> {
+  const { db } = ctx;
+  const cands = await db.query<GuestRow & { r_status: string; r_event: string; r_started: Date }>(
+    `select g.*, r.status as r_status, r.event_id as r_event, r.started_at as r_started from guests g join runs r on r.id=g.run_id
+     where g.email=$1 and (r.status='active' or (r.status='closed' and r.closed_at > $2)) order by r.started_at desc`,
+    [mail.from, new Date(ctx.now().getTime() - 3 * 86400_000)],
+  );
+  if (!cands.length) return null;
+  let pick = cands.length === 1 ? cands[0] : undefined;
+  if (!pick) {
+    const refs = [mail.inReplyTo, ...mail.references].filter(Boolean) as string[];
+    if (refs.length) {
+      const hits = await db.query<{ run_id: string }>("select run_id from messages where smtp_message_id = any($1::text[]) and run_id is not null", [refs]);
+      pick = cands.find((c) => hits.some((h) => h.run_id === c.run_id));
+    }
+  }
+  if (!pick) {
+    const ev = mail.subject.match(/\[([^\]]+)\]/)?.[1];
+    if (ev) pick = cands.find((c) => c.r_event.toLowerCase() === ev.toLowerCase() && c.r_status === "active") || cands.find((c) => c.r_event.toLowerCase() === ev.toLowerCase());
+  }
+  pick ??= cands.find((c) => c.r_status === "active") || cands[0];
+  const [run] = await db.query<RunRow>("select * from runs where id=$1", [pick.run_id]);
+  return { run, guest: pick };
+}
+
+export function describe(c: Classification): string {
+  if (c.intent === "yes") return `attending · ${1 + (c.plus_ones || 0)} seat${c.plus_ones ? "s" : ""}${c.dietary.length ? " · " + T.dietText(c.dietary) : ""}`;
+  if (c.intent === "no") return c.opt_out ? "declined · asked not to be emailed" : "declined";
+  return `${c.intent}${c.opt_out ? " · asked not to be emailed" : ""}`;
+}
+
+export async function handleInbound(ctx: Ctx, mail: IncomingMail): Promise<string> {
+  const { db } = ctx;
+  const now = ctx.now();
+  if (!mail.messageId) return "no message id";
+  const seen = await db.query("select 1 from inbound_seen where message_id=$1", [mail.messageId]);
+  if (seen.length) return "already processed";
+
+  const markSeen = (t: Db) => t.query("insert into inbound_seen (message_id, processed_at) values ($1,$2) on conflict do nothing returning message_id", [mail.messageId, now]);
+  const storeIn = (t: Db, runId: string | null, guestId: string | null, status: string, parsed: unknown) =>
+    t.query(
+      `insert into messages (run_id, guest_id, direction, kind, to_email, from_email, subject, body_text, smtp_message_id, in_reply_to, references_ids, parsed, status, created_at)
+       values ($1,$2,'in','reply',$3,$4,$5,$6,$7,$8,$9,$10::text::jsonb,$11,$12)`,
+      [runId, guestId, mail.to[0] || null, mail.from, mail.subject, mail.text.slice(0, 5000), mail.messageId, mail.inReplyTo || null, mail.references.join(" ") || null, JSON.stringify(parsed ?? null), status, now],
+    );
+
+  if (!mail.from || mail.from === ctx.mail.mailer.fromAddress.toLowerCase()) {
+    await markSeen(db);
+    return "own message";
+  }
+  if (mail.isBounce) {
+    await db.tx(async (t) => {
+      if (!(await markSeen(t)).length) return;
+      for (const addr of mail.bouncedRecipients) {
+        const hit = await t.query<{ run_id: string; guest_id: string }>(
+          "update guests set bounced=true where email=$1 and run_id in (select id from runs where status='active') returning run_id, guest_id", [addr]);
+        for (const h of hit) await log(t, h.run_id, "bounce", `Email to ${addr} bounced; no more emails to this guest.`, h.guest_id, now);
+      }
+    });
+    return "bounce";
+  }
+
+  const route = await routeReply(ctx, mail);
+  if (!route) {
+    await db.tx(async (t) => {
+      if (!(await markSeen(t)).length) return;
+      await storeIn(t, null, null, "ignored", { reason: "unknown sender" });
+      await log(t, null, "unknown_sender", `Ignored email from ${mail.from}: not a guest of any open event.`, null, now);
+    });
+    return "unknown sender";
+  }
+  const { run, guest } = route;
+
+  if (run.status !== "active" || now >= new Date(run.closes_at)) {
+    await db.tx(async (t) => {
+      if (!(await markSeen(t)).length) return;
+      await storeIn(t, run.id, guest.guest_id, "ignored", { reason: "after close" });
+      await log(t, run.id, "late_reply", `${guest.guest_id} replied after RSVPs closed; not counted, nothing sent.`, guest.guest_id, now);
+    });
+    return "late";
+  }
+  if (isAutoReply(mail.text, mail.subject)) {
+    await db.tx(async (t) => {
+      if (!(await markSeen(t)).length) return;
+      await storeIn(t, run.id, guest.guest_id, "ignored", { reason: "auto-reply" });
+      await log(t, run.id, "auto_reply", `${guest.guest_id}: automatic reply (out of office) ignored; still waiting for a real answer.`, guest.guest_id, now);
+    });
+    return "auto-reply";
+  }
+
+  const c = await classifyReply(mail.text, { useLlm: ctx.useLlm });
+  return db.tx(async (t) => {
+    if (!(await markSeen(t)).length) return "already processed";
+    const [g] = await t.query<GuestRow>("select * from guests where id=$1 for update", [guest.id]);
+    await storeIn(t, run.id, g.guest_id, "received", c);
+    const muted = g.muted || c.opt_out;
+    const upd: Record<string, unknown> = { replied: true, last_reply_at: now, last_reply_text: c.cleaned.slice(0, 500), intent: c.intent };
+    if (c.opt_out) { upd.do_not_contact = true; upd.muted = true; }
+    const [invite] = await t.query<{ smtp_message_id: string }>("select smtp_message_id from messages where run_id=$1 and guest_id=$2 and kind='invite'", [run.id, g.guest_id]);
+    const thread = { inReplyTo: mail.messageId, references: [invite?.smtp_message_id, mail.messageId].filter(Boolean) as string[] };
+    let action = "";
+
+    if (c.intent === "yes") {
+      const plus = c.plus_ones ?? 0;
+      if (g.state !== "attending") upd.clear_yes_at = now;
+      Object.assign(upd, { state: "attending", plus_ones: plus });
+      upd.dietary = JSON.stringify(c.dietary.map((d) => ({ category: d.category, count: d.count })));
+      if (!muted) {
+        const m = T.ack(run, g, plus + 1, c.dietary);
+        await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "ack", dedupe: `${run.id}:${g.guest_id}:ack:${mail.messageId}`, to: g.email, subject: m.subject, text: m.text, ...thread });
+        action = "reply sent";
+      } else action = "no reply (asked not to be emailed)";
+    } else if (c.intent === "no") {
+      Object.assign(upd, { state: "declined", muted: true, clear_yes_at: null, plus_ones: 0, dietary: "[]" });
+      action = c.opt_out ? "contact stopped, no reply" : "declined, never emailed again";
+    } else {
+      const canClarify = !muted && !g.clarify_sent_at;
+      if (g.state === "attending" || g.state === "declined") {
+        if (canClarify) {
+          const m = T.clarify(run, g);
+          await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "clarify", dedupe: `${run.id}:${g.guest_id}:clarify`, to: g.email, subject: m.subject, text: m.text, ...thread });
+          upd.clarify_sent_at = now;
+          action = "clarifying question sent; earlier clear answer still stands";
+        } else action = "unclear; earlier clear answer still stands";
+      } else if (g.state === "clarifying") {
+        upd.state = "unclear";
+        if (!muted && config.SEND_NOT_COUNTED_NOTE) {
+          const m = T.notCounted(run, g);
+          await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "note", dedupe: `${run.id}:${g.guest_id}:note`, to: g.email, subject: m.subject, text: m.text, ...thread });
+        }
+        action = "still unclear after clarifying; not counted";
+      } else if (canClarify) {
+        const m = T.clarify(run, g);
+        await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "clarify", dedupe: `${run.id}:${g.guest_id}:clarify`, to: g.email, subject: m.subject, text: m.text, ...thread });
+        Object.assign(upd, { state: "clarifying", clarify_sent_at: now });
+        action = "clarifying question sent";
+      } else {
+        upd.state = "unclear";
+        action = "unclear; not counted";
+      }
+    }
+    const keys = Object.keys(upd);
+    await t.query(
+      `update guests set ${keys.map((k, i) => `${k}=$${i + 2}${k === "dietary" ? "::text::jsonb" : ""}`).join(", ")} where id=$1`,
+      [g.id, ...keys.map((k) => upd[k])],
+    );
+    await log(t, run.id, "reply", `${g.guest_id} “${c.cleaned.slice(0, 120)}” → ${describe(c)} · ${action}${c.reason ? ` (${c.reason})` : ""}`, g.guest_id, now);
+    return action;
+  });
+}
+
+async function pollInbox(ctx: Ctx): Promise<number> {
+  const { db, mail } = ctx;
+  if (!mail.inbox) return 0;
+  const [r] = await db.query<{ since: Date | null }>(
+    "select min(started_at) as since from runs where status='active' or (status='closed' and closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
+  if (!r?.since) return 0;
+  const [lock] = await db.query<{ last_imap_uid: string | number }>("select last_imap_uid from tick_lock where id=1");
+  const msgs = await mail.inbox.fetch(new Date(r.since), Number(lock?.last_imap_uid || 0), 100);
+  let n = 0;
+  for (const m of msgs) {
+    try {
+      await handleInbound(ctx, m);
+      n++;
+    } catch (e) {
+      await log(db, null, "inbound_error", `Could not process ${m.messageId} from ${m.from}: ${(e as Error).message}`);
+    }
+    await db.query("update tick_lock set last_imap_uid=greatest(last_imap_uid,$1) where id=1", [m.uid]);
+  }
+  return n;
+}
+
+// ======================= Reminders & close =======================
+
+export async function scheduleReminders(ctx: Ctx): Promise<number> {
+  const { db } = ctx;
+  const now = ctx.now();
+  const runs = await db.query<RunRow>("select * from runs where status='active' and closes_at > $1", [now]);
+  let n = 0;
+  for (const r of runs) {
+    let k = 0;
+    for (let i = 1; i <= config.MAX_REMINDERS; i++) {
+      const due = addMin(new Date(r.started_at), i * num(r.gap_min));
+      if (due < new Date(r.closes_at) && due <= now) k = i;
+    }
+    if (!k) continue;
+    const gs = await db.query<GuestRow>(
+      `select g.* from guests g where g.run_id=$1 and g.state='awaiting' and not g.replied and not g.muted and not g.bounced and g.reminders_sent < $2
+       and exists (select 1 from messages m where m.run_id=g.run_id and m.guest_id=g.guest_id and m.kind='invite' and m.status='sent')`,
+      [r.id, k],
+    );
+    for (const g of gs) {
+      const [inv] = await db.query<{ smtp_message_id: string }>("select smtp_message_id from messages where run_id=$1 and guest_id=$2 and kind='invite'", [r.id, g.guest_id]);
+      const m = T.reminder(r, g, k);
+      const ok = await enqueue(ctx, db, { runId: r.id, guestId: g.guest_id, kind: `reminder${k}`, dedupe: `${r.id}:${g.guest_id}:reminder${k}`, to: g.email, subject: m.subject, text: m.text, inReplyTo: inv?.smtp_message_id, references: inv ? [inv.smtp_message_id] : [] });
+      await db.query("update guests set reminders_sent=$2 where id=$1", [g.id, k]);
+      if (ok) n++;
+    }
+    if (gs.length) await log(db, r.id, "reminders", `Reminder ${k} queued for ${gs.length} guest(s) who haven't replied.`, null, now);
+  }
+  return n;
+}
+
+export async function closeRun(ctx: Ctx, runId: string): Promise<boolean> {
+  const { db } = ctx;
+  const now = ctx.now();
+  return db.tx(async (t) => {
+    const [r] = await t.query<RunRow>("update runs set status='closed', closed_at=$2 where id=$1 and status='active' returning *", [runId, now]);
+    if (!r) return false;
+    const gs = await t.query<GuestRow>("select * from guests where run_id=$1 order by row_order", [r.id]);
+    const results = seat(gs as unknown as SeatGuest[], r.capacity);
+    const report = formatReport(results, gs as unknown as SeatGuest[]);
+    await t.query("update runs set report_text=$2 where id=$1", [r.id, report.text]);
+    const byId = new Map(gs.map((g) => [g.guest_id, g]));
+    for (const res of results) {
+      const g = byId.get(res.guest_id)!;
+      await t.query("update guests set final_status=$2, final_seats=$3 where id=$1", [g.id, res.status, res.seats]);
+      if (res.escalate) {
+        const m = T.escalation(r, g, res.escalate);
+        await enqueue(ctx, t, { runId: r.id, guestId: g.guest_id, kind: "escalation", dedupe: `${r.id}:${g.guest_id}:escalation`, to: r.host_email, subject: m.subject, text: m.text });
+      }
+    }
+    const f = T.finalReport(r, report.text);
+    await enqueue(ctx, t, { runId: r.id, guestId: null, kind: "final", dedupe: `${r.id}:host:final`, to: r.host_email, subject: f.subject, text: f.text });
+    for (const res of results) {
+      const g = byId.get(res.guest_id)!;
+      if (g.muted || g.do_not_contact || g.bounced) continue;
+      if (res.status === "ATTENDING" && config.SEND_CONFIRMATIONS) {
+        const m = T.confirmed(r, g, res.seats, g.dietary || []);
+        await enqueue(ctx, t, { runId: r.id, guestId: g.guest_id, kind: "confirm", dedupe: `${r.id}:${g.guest_id}:confirm`, to: g.email, subject: m.subject, text: m.text });
+      } else if (res.status === "WAITLISTED") {
+        const m = T.waitlisted(r, g, res.requested);
+        await enqueue(ctx, t, { runId: r.id, guestId: g.guest_id, kind: "waitlist", dedupe: `${r.id}:${g.guest_id}:waitlist`, to: g.email, subject: m.subject, text: m.text });
+      }
+    }
+    await t.query("update messages set status='cancelled', error='RSVP window closed' where run_id=$1 and status='queued' and kind in ('invite','reminder1','reminder2','ack','clarify','note')", [r.id]);
+    const esc = results.filter((x) => x.escalate).map((x) => x.guest_id);
+    await log(t, r.id, "closed", `RSVPs closed. Headcount ${report.total} of ${r.capacity}.${esc.length ? ` Escalated: ${esc.join(", ")}.` : ""} Final report queued to ${r.host_email}.`, null, now);
+    return true;
+  });
+}
+
+export async function closeDue(ctx: Ctx): Promise<number> {
+  const due = await ctx.db.query<{ id: string }>("select id from runs where status='active' and closes_at <= $1 order by closes_at", [ctx.now()]);
+  let n = 0;
+  for (const d of due) if (await closeRun(ctx, d.id)) n++;
+  return n;
+}
+
+// ======================= Tick =======================
+
+export type TickResult = { skipped?: string; inbound?: number; reminders?: number; closed?: number; sent?: number; cancelled?: number; failed?: number; ms?: number };
+
+export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number } = {}): Promise<TickResult> {
+  const { db } = ctx;
+  const start = Date.now();
+  const deadline = start + config.TICK_BUDGET_MS;
+  const now = ctx.now();
+  const holder = globalThis.crypto.randomUUID();
+  const lockArgs: unknown[] = [new Date(now.getTime() + config.TICK_BUDGET_MS + 10_000), holder, now];
+  let cond = "locked_until < $3";
+  if (opts.minIntervalMs) {
+    cond += " and last_tick_at < $4";
+    lockArgs.push(new Date(now.getTime() - opts.minIntervalMs));
+  }
+  const got = await db.query(`update tick_lock set locked_until=$1, holder=$2, last_tick_at=$3 where id=1 and ${cond} returning id`, lockArgs);
+  if (!got.length) return { skipped: "another tick is running or ran recently" };
+  const out: TickResult = {};
+  try {
+    try { out.inbound = await pollInbox(ctx); } catch (e) { await log(db, null, "inbox_error", (e as Error).message.slice(0, 300)); }
+    out.reminders = await scheduleReminders(ctx);
+    out.closed = await closeDue(ctx);
+    Object.assign(out, await drain(ctx, deadline));
+  } finally {
+    await db.query("update tick_lock set locked_until='epoch' where id=1 and holder=$1", [holder]);
+  }
+  out.ms = Date.now() - start;
+  return out;
+}
+
+// ======================= Read models =======================
+
+export async function getRunDetail(db: Db, runId: string) {
+  if (!/^[0-9a-f-]{36}$/i.test(runId)) return null;
+  const [run] = await db.query<RunRow>("select * from runs where id=$1", [runId]);
+  if (!run) return null;
+  const guests = await db.query<GuestRow>("select * from guests where run_id=$1 order by row_order", [runId]);
+  const messages = await db.query<MessageRow>(
+    "select id, run_id, guest_id, direction, kind, to_email, from_email, subject, body_text, status, error, created_at, sent_at, parsed from messages where run_id=$1 order by created_at, priority", [runId]);
+  const activity = await db.query<{ at: Date; type: string; detail: string; guest_id: string | null }>(
+    "select at, type, detail, guest_id from event_log where run_id=$1 order by at desc, id desc limit 200", [runId]);
+  const counts = {
+    total: guests.length,
+    attending: guests.filter((g) => g.state === "attending").length,
+    awaiting: guests.filter((g) => g.state === "awaiting").length,
+    clarifying: guests.filter((g) => g.state === "clarifying").length,
+    out: guests.filter((g) => g.state === "declined" || g.state === "unclear").length,
+    replied: guests.filter((g) => g.replied).length,
+    seatsRequested: guests.filter((g) => g.state === "attending").reduce((a, g) => a + 1 + g.plus_ones, 0),
+    vipSilent: guests.filter((g) => g.vip && (g.state === "awaiting" || g.state === "clarifying")).map((g) => g.guest_id),
+    emailsSent: messages.filter((m) => m.direction === "out" && m.status === "sent").length,
+    emailsQueued: messages.filter((m) => m.direction === "out" && (m.status === "queued" || m.status === "sending")).length,
+    repliesAnswered: messages.filter((m) => m.direction === "out" && ["ack", "clarify", "note"].includes(m.kind) && m.status === "sent").length,
+  };
+  const nextReminder = (() => {
+    if (run.status !== "active") return null;
+    for (let i = 1; i <= config.MAX_REMINDERS; i++) {
+      const due = addMin(new Date(run.started_at), i * num(run.gap_min));
+      if (due < new Date(run.closes_at) && due > new Date()) return { k: i, at: due };
+    }
+    return null;
+  })();
+  return { run, guests, messages, activity, counts, nextReminder };
+}
+
+export async function listRuns(db: Db) {
+  const runs = await db.query<RunRow & { guests: number; attending_seats: number; replied: number; vip_silent: number }>(
+    `select r.*, (select count(*)::int from guests g where g.run_id=r.id) as guests,
+       (select coalesce(sum(case when g.state='attending' then 1+g.plus_ones else 0 end),0)::int from guests g where g.run_id=r.id) as attending_seats,
+       (select count(*)::int from guests g where g.run_id=r.id and g.replied) as replied,
+       (select count(*)::int from guests g where g.run_id=r.id and g.vip and g.state in ('awaiting','clarifying')) as vip_silent
+     from runs r order by r.created_at desc limit 200`);
+  const rejected = await db.query<{ id: string; event_id: string | null; event_name: string | null; host_email: string | null; file_name: string | null; errors: FileError[]; created_at: Date }>(
+    "select * from rejected_uploads order by created_at desc limit 20");
+  const recent = await db.query<{ at: Date; run_id: string; event_id: string; guest_id: string; name: string; text: string; reply: string | null; kind: string | null }>(
+    `select m.created_at as at, m.run_id, r.event_id, m.guest_id, g.name, coalesce(m.parsed->>'cleaned', m.body_text) as text,
+       (select o.body_text from messages o where o.run_id=m.run_id and o.guest_id=m.guest_id and o.direction='out' and o.kind in ('ack','clarify','note') and o.created_at >= m.created_at order by o.created_at limit 1) as reply,
+       (select o.kind from messages o where o.run_id=m.run_id and o.guest_id=m.guest_id and o.direction='out' and o.kind in ('ack','clarify','note') and o.created_at >= m.created_at order by o.created_at limit 1) as kind
+     from messages m join runs r on r.id=m.run_id left join guests g on g.run_id=m.run_id and g.guest_id=m.guest_id
+     where m.direction='in' and m.status='received' order by m.created_at desc limit 8`);
+  const totals = await db.query<{ invited: number; replied: number; delivered: number }>(
+    `select (select count(*)::int from guests) as invited, (select count(*)::int from guests where replied) as replied,
+       (select count(*)::int from runs where status='closed') as delivered`);
+  return { runs, rejected, recent, totals: totals[0] };
+}

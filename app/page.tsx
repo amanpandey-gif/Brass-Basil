@@ -1,231 +1,123 @@
 "use client";
 
-import { useRef, useState } from "react";
-import type { EmailKind, GuestReply, RunResult } from "../lib/types";
+import Link from "next/link";
+import { ErrorBox, fmtLeft, ist, Ring, useNow, usePoll } from "./ui";
 
-const KINDS: EmailKind[] = ["INVITE", "REMINDER", "CLARIFICATION", "WAITLIST", "ESCALATION", "FINAL_HEADCOUNT", "INPUT_ERROR"];
+type RunSummary = { runId: string; eventId: string; eventName: string; status: string; startedAt: string; closesAt: string; closedAt: string | null; capacity: number; guests: number; attendingSeats: number; replied: number; vipSilent: number };
+type Overview = {
+  runs: RunSummary[];
+  rejected: { id: string; eventId: string | null; eventName: string | null; fileName: string | null; errors: { message: string }[]; createdAt: string }[];
+  recent: { at: string; runId: string; eventId: string; guestId: string; name: string; text: string; reply: string | null; kind: string | null }[];
+  totals: { invited: number; replied: number; delivered: number };
+};
+
+function greeting() {
+  const h = Number(new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour: "numeric", hour12: false }));
+  return h < 12 ? "Good morning." : h < 17 ? "Good afternoon." : "Good evening.";
+}
 
 export default function Home() {
-  const [file, setFile] = useState<Blob | null>(null);
-  const [fileName, setFileName] = useState("");
-  const [extra, setExtra] = useState<GuestReply[]>([]);
-  const [result, setResult] = useState<RunResult | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [netError, setNetError] = useState("");
-  const [over, setOver] = useState(false);
-  const [kindFilter, setKindFilter] = useState<EmailKind | "ALL">("ALL");
-  const [rGuest, setRGuest] = useState("");
-  const [rMinute, setRMinute] = useState("5");
-  const [rText, setRText] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  async function run(f: Blob, replies: GuestReply[]) {
-    setBusy(true);
-    setNetError("");
-    try {
-      const fd = new FormData();
-      fd.append("file", f, "event.xlsx");
-      if (replies.length) fd.append("replies", JSON.stringify(replies));
-      const res = await fetch("/api/run", { method: "POST", body: fd });
-      const json = (await res.json()) as RunResult;
-      setResult(json);
-      if (json.ok && !rGuest && json.guests[0]) setRGuest(json.guests[0].guest_id);
-    } catch (e) {
-      setNetError(`Could not reach the server: ${(e as Error).message}`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function pick(f: File | null | undefined) {
-    if (!f) return;
-    setFile(f);
-    setFileName(f.name);
-    setExtra([]);
-    setRGuest("");
-    run(f, []);
-  }
-
-  async function loadSample(withReplies: boolean, broken = false) {
-    const res = await fetch(`/api/template?replies=${withReplies ? 1 : 0}${broken ? "&broken=1" : ""}`);
-    const blob = await res.blob();
-    setFile(blob);
-    setFileName(broken ? "Sample (broken: guest without email)" : withReplies ? "Sample (with replies)" : "Sample (no replies)");
-    setExtra([]);
-    setRGuest("");
-    run(blob, []);
-  }
-
-  function addReply() {
-    if (!file || !rGuest || !rText.trim()) return;
-    const next = [...extra, { guest_id: rGuest, minute: Number(rMinute) || 0, text: rText.trim() }];
-    setExtra(next);
-    setRText("");
-    run(file, next);
-  }
-
-  function removeReply(i: number) {
-    if (!file) return;
-    const next = extra.filter((_, j) => j !== i);
-    setExtra(next);
-    run(file, next);
-  }
-
-  const ok = result && result.ok ? result : null;
-  const bad = result && !result.ok ? result : null;
+  const { data, error, loading } = usePoll<Overview>("/api/events");
+  const now = useNow();
+  const live = (data?.runs || []).filter((r) => r.status === "active").sort((a, b) => +new Date(a.closesAt) - +new Date(b.closesAt));
+  const chasing = live.reduce((a, r) => a + (r.guests - r.replied), 0);
+  const next = live[0];
+  const recentBlocked = (data?.rejected || []).filter((x) => now - +new Date(x.createdAt) < 24 * 3600_000).slice(0, 3);
+  const calls = [
+    ...live.filter((r) => r.vipSilent > 0).map((r) => ({ key: r.runId, kind: "vip" as const, r })),
+    ...recentBlocked.map((x) => ({ key: x.id, kind: "blocked" as const, x })),
+  ];
 
   return (
-    <main className="wrap">
-      <header className="top">
+    <>
+      <h1>{greeting()}<br />
+        {live.length ? <span className="soft">The desk is chasing <span className="gold">{chasing} guest{chasing === 1 ? "" : "s"}</span> so you don&apos;t have to.</span>
+          : <span className="soft">Drop in a guest list and the desk does the chasing.</span>}
+      </h1>
+      {error && <ErrorBox msg={error} />}
+
+      <div className="grid g-main section">
+        {next ? (
+          <Link href={`/events/${next.runId}`} className="card glow" style={{ textDecoration: "none" }}>
+            <div className="row between"><span className="pill p-green">● Closing next</span><span className="mono small" style={{ color: "var(--brass)" }}>{next.eventId}</span></div>
+            <div className="row" style={{ gap: 28, marginTop: 14, alignItems: "center" }}>
+              <Ring value={next.attendingSeats} max={next.capacity} label={next.attendingSeats > next.capacity ? `requested · ${next.capacity} seats` : undefined} />
+              <div>
+                <div className="serif" style={{ fontSize: 34, lineHeight: 1.1 }}>{next.eventName || next.eventId}</div>
+                <div className="eyebrow" style={{ marginTop: 14 }}>Window closes in</div>
+                <div className="countdown">{fmtLeft(+new Date(next.closesAt) - now)}</div>
+                <div className="muted small">at {ist(next.closesAt)} IST</div>
+              </div>
+            </div>
+            <div className="row" style={{ marginTop: 16 }}>
+              <span className="pill p-green">{next.attendingSeats} seats requested</span>
+              <span className="pill p-coral">{next.guests - next.replied} awaiting{next.vipSilent ? ` · ${next.vipSilent} VIP` : ""}</span>
+              <span className="pill p-blue">{next.replied} of {next.guests} replied</span>
+            </div>
+          </Link>
+        ) : (
+          <div className="card glow empty">
+            <div className="serif" style={{ fontSize: 26, color: "var(--ink)" }}>{loading ? "Loading…" : "No live events"}</div>
+            <p>Upload one event&apos;s Excel file. Invitations go out straight away, and you get one Final headcount email when RSVPs close.</p>
+            <Link href="/events/new" className="btn gold">＋ New event</Link>
+          </div>
+        )}
+
         <div>
-          <h1>Basil <span>&amp;</span> Brass · Headcount</h1>
-          <p className="sub">Upload one event&apos;s guest list. Every guest is emailed, chased and counted. The host gets one Final headcount email.</p>
-        </div>
-        <div className="row small">
-          <a className="btn" href="/api/template?replies=0">Download template</a>
-          <a className="btn" href="/api/run" target="_blank" rel="noreferrer">API docs</a>
-        </div>
-      </header>
-
-      <section className="panel">
-        <div
-          className={`drop ${over ? "over" : ""}`}
-          onClick={() => inputRef.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); setOver(true); }}
-          onDragLeave={() => setOver(false)}
-          onDrop={(e) => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files?.[0]); }}
-        >
-          <strong>{fileName ? `Loaded: ${fileName}` : "Drop the event workbook here, or click to choose"}</strong>
-          <span className="muted small">.xlsx with a <code>Guests</code> sheet (guest_id, name, email, vip) and an <code>Event</code> sheet. Optional <code>Replies</code> sheet (guest_id, minute, reply) to simulate guest answers.</span>
-          <input ref={inputRef} type="file" accept=".xlsx,.xls,.csv" hidden onChange={(e) => { pick(e.target.files?.[0]); e.target.value = ""; }} />
-        </div>
-        <div className="row" style={{ marginTop: 12 }}>
-          <span className="muted small">No file handy?</span>
-          <button onClick={() => loadSample(true)} disabled={busy}>Run sample with replies</button>
-          <button onClick={() => loadSample(false)} disabled={busy}>Run sample, nobody replies</button>
-          <button onClick={() => loadSample(false, true)} disabled={busy}>Try a broken file</button>
-          {busy && <span className="muted small">Processing…</span>}
-        </div>
-      </section>
-
-      {netError && <div className="err"><h2>Something went wrong</h2>{netError}</div>}
-
-      {bad && (
-        <div className="err" role="alert">
-          <h2>The file can&apos;t be processed. Nothing was sent to guests.</h2>
-          <ul>{bad.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
-          {bad.emails[0] ? (
-            <>
-              <div className="mailhead">Email sent to host <b>{bad.emails[0].to}</b> · Subject: <b>{bad.emails[0].subject}</b></div>
-              <pre className="mail">{bad.emails[0].body}</pre>
-            </>
-          ) : (
-            <p className="small">No valid host email in the file, so these errors are shown here only.</p>
-          )}
-        </div>
-      )}
-
-      {ok && (
-        <>
-          {ok.warnings.length > 0 && (
-            <div className="warn"><b>Notes:</b><ul style={{ margin: "4px 0 0" }}>{ok.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul></div>
-          )}
-
-          <div className="stats" style={{ marginBottom: 16 }}>
-            <div className="stat"><div className="n">{ok.total_headcount}<span className="muted" style={{ fontSize: 15 }}> / {ok.venue_capacity}</span></div><div className="l">Headcount / capacity</div></div>
-            <div className="stat"><div className="n">{ok.guests.filter((g) => g.status === "ATTENDING").length}</div><div className="l">Guests attending</div></div>
-            <div className="stat"><div className="n">{ok.guests.filter((g) => g.status === "WAITLISTED").length}</div><div className="l">Waitlisted</div></div>
-            <div className="stat"><div className="n">{ok.guests.filter((g) => g.status === "DECLINED").length}</div><div className="l">Declined</div></div>
-            <div className="stat"><div className="n">{ok.guests.filter((g) => g.status === "NO_REPLY").length}</div><div className="l">No reply</div></div>
-            <div className="stat"><div className="n">{ok.emails.length}</div><div className="l">Emails sent</div></div>
-          </div>
-
-          <div className="grid2">
-            <section className="panel">
-              <h2>Host email: Final headcount</h2>
-              <div className="mailhead">To <b>{ok.final_headcount_email.to}</b> · at minute {ok.final_headcount_email.minute} · Subject: <b>{ok.final_headcount_email.subject}</b></div>
-              <pre className="mail">{ok.final_report}</pre>
-            </section>
-            <div>
-              {ok.emails.filter((e) => e.kind === "ESCALATION").map((e, i) => (
-                <section className="panel esc" key={i}>
-                  <h2>VIP escalation</h2>
-                  <div className="mailhead">To <b>{e.to}</b> · Subject: <b>{e.subject}</b></div>
-                  <pre className="mail">{e.body}</pre>
-                </section>
-              ))}
-              {ok.escalations.length === 0 && (
-                <section className="panel"><h2>VIP escalations</h2><p className="muted small" style={{ margin: 0 }}>None. Every VIP replied before the window closed.</p></section>
-              )}
-              <section className="panel">
-                <h2>Simulate a guest reply</h2>
-                <p className="muted small" style={{ marginTop: 0 }}>Type what a guest wrote back and when (minutes after the invite). The whole timeline is replayed.</p>
-                <div className="replyform">
-                  <select value={rGuest} onChange={(e) => setRGuest(e.target.value)} aria-label="Guest">
-                    {ok.guests.map((g) => <option key={g.guest_id} value={g.guest_id}>{g.guest_id} {g.name}</option>)}
-                  </select>
-                  <input type="number" min={0} value={rMinute} onChange={(e) => setRMinute(e.target.value)} aria-label="Minute" title="Minutes after the first email" />
-                  <textarea rows={1} placeholder="Guest's reply, e.g. Yes, +1, vegan" value={rText} onChange={(e) => setRText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addReply(); } }} />
-                  <button className="primary" onClick={addReply} disabled={busy || !rText.trim()}>Add</button>
-                </div>
-                {extra.length > 0 && (
-                  <ul className="small" style={{ paddingLeft: 18, marginBottom: 0 }}>
-                    {extra.map((r, i) => (
-                      <li key={i}>{r.guest_id} @ {r.minute}m: “{r.text}” <button style={{ padding: "0 6px", fontSize: 12 }} onClick={() => removeReply(i)}>remove</button></li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            </div>
-          </div>
-
-          <section className="panel">
-            <h2>Guests · {ok.event.event_id} {ok.event.event_name}</h2>
-            <div className="tablewrap">
-              <table>
-                <thead><tr><th>ID</th><th>Guest</th><th>Status</th><th>Seats</th><th>Dietary</th><th>Replies (minute: text → read as)</th><th>Note</th></tr></thead>
-                <tbody>
-                  {ok.guests.map((g) => (
-                    <tr key={g.guest_id}>
-                      <td><code>{g.guest_id}</code></td>
-                      <td>{g.name}{g.vip && <span className="vip">VIP</span>}<div className="muted small">{g.email}</div></td>
-                      <td><span className={`pill ${g.status}`}>{g.status}</span></td>
-                      <td>{g.seats}</td>
-                      <td className="small">{Object.entries(g.dietary).map(([k, v]) => `${k}×${v}`).join(", ") || <span className="muted">–</span>}</td>
-                      <td className="small">{g.replies.length ? g.replies.map((r, i) => <div key={i}>{r.minute}m: “{r.text}” <span className="muted">→ {r.interpreted}</span></div>) : <span className="muted">–</span>}</td>
-                      <td className="small muted">{g.note}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section className="panel">
-            <h2>Outbox: every email the system sent</h2>
-            <div className="filters">
-              {(["ALL", ...KINDS] as const).filter((k) => k === "ALL" || ok.emails.some((e) => e.kind === k)).map((k) => (
-                <button key={k} className={kindFilter === k ? "on" : ""} onClick={() => setKindFilter(k)}>
-                  {k} ({k === "ALL" ? ok.emails.length : ok.emails.filter((e) => e.kind === k).length})
-                </button>
-              ))}
-            </div>
-            {ok.emails.filter((e) => kindFilter === "ALL" || e.kind === kindFilter).map((e, i) => (
-              <details className="mailitem" key={i}>
-                <summary>
-                  <span className="t">{e.minute}m</span>
-                  <span className={`pill k-${e.kind}`}>{e.kind}</span>
-                  <span className="small">{e.to}</span>
-                  <b className="small">{e.subject}</b>
-                </summary>
-                <pre className="mail">{e.body}</pre>
-              </details>
+          <div className="eyebrow" style={{ color: "var(--brass)", marginBottom: 10 }}>Needs your call · {calls.length}</div>
+          <div className="stack">
+            {calls.length === 0 && <div className="card muted small">Nothing needs you right now. Silent VIPs and blocked files show up here.</div>}
+            {calls.map((c) => c.kind === "vip" ? (
+              <div key={c.key} className="call brass">
+                <h3>♛ VIP silent · {c.r.eventName || c.r.eventId}</h3>
+                <div className="muted small">{c.r.vipSilent} VIP{c.r.vipSilent > 1 ? "s haven't" : " hasn't"} replied. If still silent at {ist(c.r.closesAt)}, you get an escalation email.</div>
+                <Link href={`/events/${c.r.runId}`} className="btn outline-gold" style={{ marginTop: 10 }}>Open event →</Link>
+              </div>
+            ) : (
+              <div key={c.key} className="call coral">
+                <h3>⚠ File blocked · {c.x.eventName || c.x.eventId || c.x.fileName}</h3>
+                <div className="muted small">{c.x.errors[0]?.message}{c.x.errors.length > 1 ? ` (+${c.x.errors.length - 1} more)` : ""} No guest was emailed.</div>
+                <Link href="/events/new" className="btn outline-coral" style={{ marginTop: 10 }}>Fix file →</Link>
+              </div>
             ))}
-          </section>
-        </>
-      )}
+          </div>
+        </div>
+      </div>
 
-      <p className="muted small">The caterer is never contacted. Every subject starts with the event ID. Emails are simulated and shown here, not delivered.</p>
-    </main>
+      <div className="grid g3 section">
+        <div className="stat"><div className="eyebrow">Headcounts delivered</div><div className="n">{data?.totals?.delivered ?? 0}</div></div>
+        <div className="stat"><div className="eyebrow">Guests replied</div><div className="n">{data?.totals?.invited ? Math.round((100 * data.totals.replied) / data.totals.invited) : 0}%</div></div>
+        <div className="stat"><div className="eyebrow">Guests chased by the team</div><div className="n">0</div></div>
+      </div>
+
+      <div className="grid g-main section">
+        <div>
+          <h2>Also live</h2>
+          <div className="stack">
+            {live.slice(1).length === 0 && <div className="card muted small">No other live events.</div>}
+            {live.slice(1).map((r) => (
+              <Link key={r.runId} href={`/events/${r.runId}`} className="card" style={{ display: "block", textDecoration: "none" }}>
+                <div className="row between">
+                  <div><span className="mono small" style={{ color: "var(--brass)" }}>{r.eventId}</span>{r.vipSilent ? <span className="small" style={{ color: "var(--brass)" }}> · {r.vipSilent} VIP silent</span> : null}
+                    <div className="serif" style={{ fontSize: 20 }}>{r.eventName}</div></div>
+                  <div style={{ textAlign: "right" }}><div className="serif" style={{ fontSize: 22 }}>{fmtLeft(+new Date(r.closesAt) - now)}</div><div className="muted small">{r.attendingSeats}/{r.capacity} seats</div></div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </div>
+        <div className="card">
+          <div className="row between"><h2 style={{ margin: 0 }}>Every reply gets an answer</h2><span className="pill p-green">live</span></div>
+          {(data?.recent || []).length === 0 && <p className="muted small">Guest replies and the desk&apos;s answers appear here as they happen.</p>}
+          {(data?.recent || []).slice(0, 4).map((x, i) => (
+            <div key={i}>
+              <div className="meta">{x.name || x.guestId} · {x.guestId} · {ist(x.at)}</div>
+              <div className="bubble them">“{x.text.slice(0, 160)}”</div>
+              {x.reply && (<><div className="meta r">The desk</div><div className="bubble us">{x.reply.split("\n\nWarm regards")[0].slice(0, 220)}</div></>)}
+            </div>
+          ))}
+        </div>
+      </div>
+    </>
   );
 }

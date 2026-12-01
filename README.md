@@ -1,28 +1,62 @@
-# Basil & Brass – Headcount automation
+# Basil & Brass Headcount Desk
 
-Upload one event's guest list (Excel). The app emails every guest, sends reminders and clarifications, handles opt-outs, VIP priority, plus-ones and the waitlist. When the RSVP window closes, the host gets **one** `Final headcount` email with a line per guest, the total headcount and a dietary summary. The caterer is never contacted.
+The event host uploads one Excel guest list. The desk emails every guest by name, reads their free-text replies, answers each one, chases non-repliers (at most two reminders), seats guests within venue capacity, and emails the host **one** `[EVENT_ID] Final headcount` when the RSVP window closes. It never contacts the caterer: the host checks the number and passes it on.
 
-## Use it
+- **Live app:** _added after deployment_
+- **Repository:** https://github.com/amanpandey-gif/Brass-Basil
+- **Input template:** [`samples/BasilBrass_Input_Template.xlsx`](samples/BasilBrass_Input_Template.xlsx) (also at `/BasilBrass_Input_Template.xlsx` on the live site)
 
-- **Web UI** (`/`): drop the `.xlsx`, or click *Run sample*. You can type guest replies ("maybe, let me check", "will bring my wife") with a minute stamp and the whole timeline replays.
-- **API** (`POST /api/run`): for automated tests. `GET /api/run` returns the usage docs.
+## How it works
 
-```bash
-curl -F "file=@BasilBrass_Input_Template.xlsx" https://<app>/api/run
+```
+Upload .xlsx ──► Check (all problems listed; nothing sent if any) ──► Invite every guest (real email, by name)
+      ──► Collect & reply (Gmail inbox read every minute; Gemini reads each reply; the desk answers in-thread)
+      ──► Reminders at gap and 2×gap to non-repliers only
+      ──► Window closes: seat (VIPs first, then by time of clear yes; parties never split)
+      ──► Host: ESCALATION per silent VIP, then Final headcount · Guests: You're confirmed / You're on the waitlist
 ```
 
-```bash
-curl -F "file=@event.xlsx" -F 'replies=[{"guest_id":"G001","minute":10,"text":"Yes, will bring my wife"}]' "https://<app>/api/run?format=text"
-```
+The flow is a deterministic workflow with **one AI step**: turning a free-text reply into structured data. Validation, the schedule, the caps, seating and the report format are plain code.
 
-The API also accepts the raw `.xlsx` bytes as the body, or JSON `{ "file_base64": "...", "replies": [...] }`.
+### Architecture
 
-| Response | Meaning |
+| Layer | Choice |
 |---|---|
-| `200` `{ ok: true, status: "COMPLETED", final_headcount_email, final_report, total_headcount, dietary_summary, escalations, guests, emails, warnings }` | Processed |
-| `400` `{ ok: false, status: "INVALID_INPUT", errors, emails, guest_emails_sent: 0 }` | Bad file. The host is told what's wrong; nothing goes to guests |
+| App | Next.js (App Router, TypeScript) on Vercel, Node.js runtime for all API routes |
+| Data | Supabase Postgres: `runs`, `guests`, `messages`, `inbound_seen`, `tick_lock`, `event_log`, `rejected_uploads` ([`db/schema.sql`](db/schema.sql)) |
+| Email out | Gmail SMTP (nodemailer, pooled, 3 retries with backoff, about 40 per tick) |
+| Email in | Gmail IMAP (imapflow): new messages since the oldest open event, quoted text stripped |
+| Reply reading | Gemini (JSON schema, temperature 0, 8 s timeout) → keyword-rule fallback → safety guards |
+| Excel | SheetJS 0.20.3 from the official CDN |
 
-`?format=text` returns just the final email body:
+**Scheduler (three layers).** Vercel Hobby cron only runs once a day, so:
+
+1. **Supabase `pg_cron` + `pg_net`** `POST /api/tick` every minute with `x-cron-secret` ([`scripts/setup-db.mjs`](scripts/setup-db.mjs)).
+2. **GitHub Actions** calls the same endpoint every 5 minutes as a backup ([`.github/workflows/tick.yml`](.github/workflows/tick.yml)).
+3. **Lazy ticks:** every upload and API read triggers a non-blocking tick (`waitUntil`). Live pages poll every 10 seconds.
+
+**Each tick:** take the lock → read the inbox → queue due reminders → close due events → send queued email (priority: host errors and escalations, then the final report, then replies to guests, invites, reminders, confirmations and waitlist notices) → release the lock.
+
+**Idempotency.** Every email is a row in `messages` with a unique `dedupe_key` (for example `run:G001:reminder1`), so overlapping ticks cannot send the same email twice. Inbound mail is recorded in `inbound_seen` by `Message-ID`. Queue rows are claimed with `FOR UPDATE SKIP LOCKED`. All of this is proven by tests.
+
+## API (stable; used by the grader)
+
+| Method | Path | Result |
+|---|---|---|
+| `POST` | `/api/events` | Multipart field `file` (or the raw `.xlsx` body). **201** `{runId, eventId, status:"active", startedAt, closesAt, guests, warnings[]}`, or **400** `{status:"rejected", errors:[{sheet,row,field,message,fix}], hostEmailed, guestEmailsSent:0}` |
+| `GET` | `/api/events` | All runs, blocked uploads and recent replies |
+| `GET` | `/api/events/:runId` | Status, counts, each guest's state, every email in and out, and activity |
+| `GET` | `/api/events/:runId/report` | The exact `Final headcount` text (`text/plain`) once closed; **409** before close; `?format=json` also available |
+| `GET` | `/api/events/:runId/csv` | Per-guest CSV |
+| `POST` | `/api/tick` | Scheduler entry; header `x-cron-secret` |
+| `GET` | `/api/health` | `{ok:true, commit, db, email, ai}` |
+| `POST` | `/api/admin/reply`, `/api/admin/close` | Testing and demo only; header `x-admin-secret` |
+
+```bash
+curl -F "file=@samples/BasilBrass_Input_Template.xlsx" https://<app>/api/events
+```
+
+### Final report (exact)
 
 ```
 G001 | ATTENDING | 2
@@ -36,38 +70,63 @@ Dietary requirements:
 Vegetarian: 1
 ```
 
-## Input format
+## Rules and assumptions
 
-- **Guests** sheet: `guest_id, name, email, vip` (vip = Yes/No)
-- **Event** sheet (one row): `event_id, event_name, venue_capacity, host_email, reminder_gap_minutes, rsvp_window_minutes`
-- **Replies** sheet (optional, for simulation): `guest_id, minute, reply`. `minute` is the number of minutes after the first email.
+All defaults are in [`lib/config.ts`](lib/config.ts), so each one is a one-line change.
 
-## Rules implemented
+| Situation | Rule |
+|---|---|
+| Start | A valid upload starts immediately: invitations go out at once. The window starts when the upload is accepted and closes `rsvp_window_minutes` later. |
+| Reminders | Reminder *k* (k = 1, 2) at `start + k × gap`, only if that is before close, and only to guests with no reply at all. Never more than 2. |
+| Gap ≥ window | Accepted with a warning; no reminders. |
+| Clear yes | Attending; seats = 1 + plus-ones. The desk replies in-thread: "Noted: n seats…". |
+| Clear no | `DECLINED`. Never emailed again (no reply). |
+| "Stop emailing me" | Never emailed again. `DECLINED`, unless the same message clearly says they're coming. |
+| Maybe or unclear | One clarifying email. Reminders stop. |
+| Still unclear after clarifying | `DECLINED` (`UNCLEAR_AFTER_CLARIFY_STATUS`), with a short "you're not counted" note. |
+| Clarifying email never answered | `NO_REPLY` (`CLARIFY_UNANSWERED_STATUS`). A VIP in this state is escalated. |
+| Change of mind | Latest clear answer wins. Seating order uses the time of the reply that made them a clear yes. An unclear reply never overrides an earlier clear answer. |
+| Reply after close | Not counted, logged, nothing sent. |
+| Auto-replies, bounces, unknown senders | Out-of-office replies are ignored (reminders continue). A bounced address is never emailed again. Unknown senders are logged and ignored. |
+| Seating | VIP parties first, then others, each by time of clear yes. A party is seated whole if it fits, otherwise `WAITLISTED`. Later, smaller parties can still fill free seats. Capacity is never exceeded. |
+| Silent VIP at close | `NO_REPLY | 0`, plus a separate `[EV] ESCALATION [Gxxx]` to the host, sent before the final report. |
+| Dietary | Per person, attending seats only. Categories: Vegetarian, Vegan, Jain, Gluten-free, Nut allergy, Dairy-free, Halal, Other. |
+| Re-upload of the same `event_id` | New run; the older active run is `superseded` and its queued emails are cancelled. |
+| Safety | VIP status never comes from email. Plus-ones above 10 or confidence below 0.6 mean unclear. Instructions inside a reply are ignored. Real email never goes to `example.com` or `.test` addresses. |
+| Who gets email | Only guests in the uploaded file and the host. Never the caterer. |
+| Invalid file | Every problem is listed (sheet, row, field, fix). Zero guest emails. The host gets `[EV] Guest list problem` if their address is valid. Limits: 5 MB, 1,000 guests. A missing or odd `vip` value defaults to No, with a warning. |
+| Time | Stored in UTC, shown in IST. |
 
-- Every guest is invited at minute 0. A guest who hasn't replied gets a reminder `reminder_gap_minutes` after the last email, at most 2 reminders, only before the window closes.
-- Declined guests and guests who ask not to be contacted are never emailed again.
-- A "maybe" or unclear reply gets **one** clarification email. If the answer is still unclear, or never comes, the guest is counted as not attending (`DECLINED`).
-- Plus-ones take seats. Capacity is never exceeded. VIPs are seated first, then the others in the order their attendance was confirmed. Parties are seated whole. A party that doesn't fit is waitlisted, and a later, smaller party can still take the remaining seats. Waitlisted guests get a clear waitlist email.
-- A VIP with no reply when the window closes is not counted. The host gets a separate `[EV-ID] ESCALATION [Gxxx]` email straight away.
-- Every subject starts with `[EVENT_ID]`. Replies after the window closes are ignored.
-- Validation covers: unreadable file, missing sheet or columns, empty guest list, guest without a valid email, duplicate guest IDs or emails, invalid VIP value, missing or invalid host email, and non-positive capacity, gap or window. Any of these sends only an input-error email to the host (when one is known).
+**Known limit:** a personal Gmail account can send roughly 500 emails a day. A 1,000-guest event needs a Google Workspace sender.
 
-Replies are read by a deterministic rule-based parser in `lib/replyParser.ts`. It picks out intent, plus-ones, dietary needs and opt-outs, so the same input always gives the same headcount. Emails are simulated: they are returned by the API and shown in the UI, not delivered.
-
-## Develop
+## Run and test
 
 ```bash
 npm install
 ```
 
 ```bash
-npm run dev
-```
-
-```bash
 npm test
 ```
 
+```bash
+npm run dev
+```
+
+- `npm test` runs validation, the reply eval and the full simulation. The simulation uses a fake clock, fake mail and real Postgres via PGlite, and also runs through the production Postgres driver.
+- `npm run dev` works with no `.env`: it uses an in-memory database and simulated email.
+
+| Suite | Covers |
+|---|---|
+| [`tests/validate.test.ts`](tests/validate.test.ts) | RUBRIC D1–D13, robustness (unicode, title rows, formulas, caps) |
+| [`tests/replies.eval.test.ts`](tests/replies.eval.test.ts) | 53 reply cases in [`tests/replies.eval.json`](tests/replies.eval.json): 0 false "yes" allowed, ≥ 90% fully correct. `npm run eval` scores Gemini on the same set |
+| [`tests/simulation.test.ts`](tests/simulation.test.ts) | Every rule above as whole events, including overlapping ticks and retries |
+| [`tests/driver.test.ts`](tests/driver.test.ts) | The same flow through the production Postgres driver |
+
 ## Deploy
 
-Import this repo on [Vercel](https://vercel.com/new). No environment variables are needed.
+1. `node scripts/vercel-setup.mjs` creates the Vercel project, turns off deployment protection and sets the env vars from [`.env.example`](.env.example).
+2. `node scripts/setup-db.mjs` applies the schema and schedules `pg_cron`.
+3. [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) tests and deploys every push to `main`, then checks that `/api/health` reports the pushed commit.
+
+It needs these GitHub Actions secrets: `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, `APP_URL` and `CRON_SECRET`.

@@ -1,0 +1,187 @@
+export type OutgoingMail = {
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+  messageId: string; // we choose it, so threading works and it is known before sending
+  inReplyTo?: string | null;
+  references?: string[];
+};
+
+export type IncomingMail = {
+  uid: number;
+  messageId: string;
+  from: string; // lowercased address
+  fromName?: string;
+  to: string[];
+  subject: string;
+  text: string;
+  inReplyTo?: string | null;
+  references: string[];
+  date: Date;
+  isBounce: boolean;
+  autoSubmitted?: string | null;
+  bouncedRecipients: string[];
+};
+
+export interface Mailer {
+  readonly fromAddress: string;
+  send(mail: OutgoingMail): Promise<void>;
+}
+
+export interface Inbox {
+  /** Fetch messages with UID greater than `afterUid`, received on/after `since`. */
+  fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]>;
+}
+
+export function domainOf(addr: string): string {
+  return (addr.split("@")[1] || "basil-brass.local").toLowerCase();
+}
+
+export function newMessageId(from: string): string {
+  const id = globalThis.crypto.randomUUID();
+  return `<${id}@${domainOf(from)}>`;
+}
+
+// ---------------- Fake transport (tests, local demo without Gmail) ----------------
+
+export class FakeMailer implements Mailer {
+  sent: OutgoingMail[] = [];
+  failNext = 0;
+  constructor(readonly fromAddress = "desk@basil-brass.test") {}
+  async send(mail: OutgoingMail) {
+    if (this.failNext > 0) {
+      this.failNext--;
+      throw new Error("simulated SMTP failure");
+    }
+    this.sent.push(mail);
+  }
+}
+
+export class FakeInbox implements Inbox {
+  messages: IncomingMail[] = [];
+  private uid = 0;
+  push(m: Partial<IncomingMail> & { from: string; text: string }) {
+    const full: IncomingMail = {
+      uid: ++this.uid,
+      messageId: m.messageId || `<in-${this.uid}-${Math.random().toString(36).slice(2)}@guest.test>`,
+      from: m.from.toLowerCase(),
+      to: m.to || [],
+      subject: m.subject || "",
+      text: m.text,
+      inReplyTo: m.inReplyTo ?? null,
+      references: m.references || [],
+      date: m.date || new Date(),
+      isBounce: m.isBounce || false,
+      autoSubmitted: m.autoSubmitted ?? null,
+      bouncedRecipients: m.bouncedRecipients || [],
+    };
+    this.messages.push(full);
+    return full;
+  }
+  async fetch(_since: Date, afterUid: number, limit: number) {
+    return this.messages.filter((m) => m.uid > afterUid).slice(0, limit);
+  }
+}
+
+// ---------------- Gmail (SMTP via nodemailer, IMAP via imapflow) ----------------
+
+export class GmailMailer implements Mailer {
+  private transport: import("nodemailer").Transporter | null = null;
+  constructor(readonly fromAddress: string, private password: string, private fromName = "Basil & Brass Events") {}
+  private async t() {
+    if (!this.transport) {
+      const nodemailer = (await import("nodemailer")).default;
+      this.transport = nodemailer.createTransport({
+        host: "smtp.gmail.com",
+        port: 465,
+        secure: true,
+        pool: true,
+        maxConnections: 3,
+        auth: { user: this.fromAddress, pass: this.password },
+      });
+    }
+    return this.transport;
+  }
+  async send(m: OutgoingMail) {
+    const t = await this.t();
+    await t.sendMail({
+      from: { name: this.fromName, address: this.fromAddress },
+      to: m.to,
+      subject: m.subject,
+      text: m.text,
+      html: m.html,
+      messageId: m.messageId,
+      inReplyTo: m.inReplyTo || undefined,
+      references: m.references && m.references.length ? m.references : undefined,
+      headers: { "X-Basil-Brass": "headcount-desk" },
+    });
+  }
+}
+
+export class GmailInbox implements Inbox {
+  constructor(private user: string, private password: string) {}
+  async fetch(since: Date, afterUid: number, limit: number): Promise<IncomingMail[]> {
+    const { ImapFlow } = await import("imapflow");
+    const { simpleParser } = await import("mailparser");
+    const client = new ImapFlow({ host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
+    const out: IncomingMail[] = [];
+    await client.connect();
+    try {
+      const lock = await client.getMailboxLock("INBOX");
+      try {
+        const sinceDay = new Date(since.getTime() - 24 * 3600 * 1000);
+        const uids: number[] = ((await client.search({ since: sinceDay }, { uid: true })) || []) as number[];
+        const wanted = uids.filter((u) => u > afterUid).sort((a, b) => a - b).slice(0, limit);
+        if (wanted.length) {
+          for await (const msg of client.fetch(wanted.join(","), { uid: true, source: true, envelope: true }, { uid: true })) {
+            try {
+              const p = await simpleParser(msg.source as Buffer);
+              const fromAddr = (p.from?.value?.[0]?.address || "").toLowerCase();
+              const refs = Array.isArray(p.references) ? p.references : p.references ? [p.references] : [];
+              const ct = String(p.headers.get("content-type") && (p.headers.get("content-type") as { value?: string }).value || "");
+              const isBounce = /mailer-daemon|postmaster/i.test(fromAddr) || /multipart\/report/i.test(ct) || /delivery status notification/i.test(p.subject || "");
+              const text = p.text || (typeof p.html === "string" ? p.html.replace(/<[^>]+>/g, " ") : "") || "";
+              const bounced = isBounce ? Array.from(new Set((text.match(/[\w.+-]+@[\w-]+\.[\w.-]+/g) || []).map((s) => s.toLowerCase()))) : [];
+              out.push({
+                uid: msg.uid,
+                messageId: p.messageId || `<uid-${msg.uid}@imap>`,
+                from: fromAddr,
+                fromName: p.from?.value?.[0]?.name,
+                to: (Array.isArray(p.to) ? p.to : p.to ? [p.to] : []).flatMap((a) => a.value.map((v) => (v.address || "").toLowerCase())),
+                subject: p.subject || "",
+                text,
+                inReplyTo: p.inReplyTo || null,
+                references: refs,
+                date: p.date || new Date(),
+                isBounce,
+                autoSubmitted: (p.headers.get("auto-submitted") as string) || null,
+                bouncedRecipients: bounced,
+              });
+            } catch {
+              out.push({ uid: msg.uid, messageId: `<uid-${msg.uid}@imap>`, from: "", to: [], subject: "", text: "", references: [], date: new Date(), isBounce: false, bouncedRecipients: [] });
+            }
+          }
+          await client.messageFlagsAdd(wanted.join(","), ["\\Seen"], { uid: true }).catch(() => {});
+        }
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await client.logout().catch(() => {});
+    }
+    return out;
+  }
+}
+
+export type MailSetup = { mailer: Mailer; inbox: Inbox | null; live: boolean };
+
+let setup: MailSetup | null = null;
+export function getMail(): MailSetup {
+  if (setup) return setup;
+  const user = process.env.GMAIL_ADDRESS;
+  const pass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
+  if (user && pass) setup = { mailer: new GmailMailer(user.toLowerCase(), pass), inbox: new GmailInbox(user, pass), live: true };
+  else setup = { mailer: new FakeMailer(), inbox: null, live: false };
+  return setup;
+}
