@@ -1,3 +1,4 @@
+import { config } from "../../../lib/config";
 import { tick } from "../../../lib/desk";
 import { errorJson, getCtx, json } from "../../../lib/runtime";
 
@@ -8,10 +9,12 @@ export const maxDuration = 60;
 async function handle(req: Request) {
   const secret = process.env.CRON_SECRET;
   const got = req.headers.get("x-cron-secret") || (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!secret || got !== secret) return json({ ok: false, error: "unauthorised" }, 401);
+  const trusted = !!secret && got === secret;
   try {
     const ctx = await getCtx();
-    return json({ ok: true, ...(await tick(ctx, { source: "cron" })) });
+    // Unsigned calls (e.g. the GitHub Actions backup) run the same throttled tick that page loads trigger.
+    const r = await tick(ctx, trusted ? { source: "cron" } : { source: "public", minIntervalMs: config.LAZY_TICK_MIN_INTERVAL_MS });
+    return json({ ok: true, trusted, ...r });
   } catch (e) {
     return errorJson(e);
   }

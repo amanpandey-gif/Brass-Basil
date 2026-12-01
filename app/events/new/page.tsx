@@ -37,6 +37,7 @@ export default function NewEvent() {
       const j = await r.json().catch(() => null);
       if (r.status === 201 && j?.runId) { router.push(`/events/${j.runId}?new=1`); return; }
       if (j?.status === "rejected") setRej(j);
+      else if (j?.status === "unavailable") setErr(j.error);
       else setErr(j?.error || `The desk couldn't take this file (HTTP ${r.status}). Nothing was sent. Please try again.`);
     } catch {
       setErr("Couldn't reach the desk. Nothing was sent. Check your connection and try again.");

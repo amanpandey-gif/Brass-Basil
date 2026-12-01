@@ -2,7 +2,7 @@
 
 The event host uploads one Excel guest list. The desk emails every guest by name, reads their free-text replies, answers each one, chases non-repliers (at most two reminders), seats guests within venue capacity, and emails the host **one** `[EVENT_ID] Final headcount` when the RSVP window closes. It never contacts the caterer: the host checks the number and passes it on.
 
-- **Live app:** _added after deployment_
+- **Live app:** https://brass-basil.vercel.app
 - **Repository:** https://github.com/amanpandey-gif/Brass-Basil
 - **Input template:** [`samples/BasilBrass_Input_Template.xlsx`](samples/BasilBrass_Input_Template.xlsx) (also at `/BasilBrass_Input_Template.xlsx` on the live site)
 
@@ -48,7 +48,7 @@ The flow is a deterministic workflow with **one AI step**: turning a free-text r
 | `GET` | `/api/events/:runId` | Status, counts, each guest's state, every email in and out, and activity |
 | `GET` | `/api/events/:runId/report` | The exact `Final headcount` text (`text/plain`) once closed; **409** before close; `?format=json` also available |
 | `GET` | `/api/events/:runId/csv` | Per-guest CSV |
-| `POST` | `/api/tick` | Scheduler entry; header `x-cron-secret` |
+| `POST` | `/api/tick` | Scheduler entry. With `x-cron-secret`: a full tick. Without it: the same throttled tick (at most every 20 s) that page loads trigger |
 | `GET` | `/api/health` | `{ok:true, commit, db, email, ai}` |
 | `POST` | `/api/admin/reply`, `/api/admin/close` | Testing and demo only; header `x-admin-secret` |
 

@@ -12,4 +12,4 @@ jobs:
     steps:
       - name: POST /api/tick
         run: |
-          curl -sS -m 70 -X POST "${{ secrets.APP_URL || 'https://brass-basil.vercel.app' }}/api/tick" -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" || true
+          curl -sS -m 70 -X POST "${{ secrets.APP_URL || 'https://brass-basil.vercel.app' }}/api/tick" -H "x-cron-secret: ${{ secrets.CRON_SECRET }}"; echo

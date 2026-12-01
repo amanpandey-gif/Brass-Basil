@@ -1,4 +1,5 @@
 import { config } from "../../../lib/config";
+import { validateWorkbook } from "../../../lib/validate";
 import { createRun, drain, listRuns } from "../../../lib/desk";
 import { background, errorJson, getCtx, json, kick } from "../../../lib/runtime";
 
@@ -31,6 +32,10 @@ export async function POST(req: Request) {
     } else {
       const ab = await req.arrayBuffer();
       if (ab.byteLength) bytes = new Uint8Array(ab);
+    }
+    // On Vercel each route runs in its own instance, so a live event needs the shared database.
+    if (process.env.VERCEL && !process.env.DATABASE_URL && validateWorkbook(bytes).ok) {
+      return json({ status: "unavailable", error: "The desk's database isn't connected yet, so this event can't be started. Nothing was sent to anyone. Your file passed every check." }, 503);
     }
     const ctx = await getCtx();
     const res = await createRun(ctx, bytes, fileName);
