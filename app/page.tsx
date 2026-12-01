@@ -46,11 +46,11 @@ export default function Home() {
     run(f, []);
   }
 
-  async function loadSample(withReplies: boolean) {
-    const res = await fetch(`/api/template?replies=${withReplies ? 1 : 0}`);
+  async function loadSample(withReplies: boolean, broken = false) {
+    const res = await fetch(`/api/template?replies=${withReplies ? 1 : 0}${broken ? "&broken=1" : ""}`);
     const blob = await res.blob();
     setFile(blob);
-    setFileName(withReplies ? "Sample (with replies)" : "Sample (no replies)");
+    setFileName(broken ? "Sample (broken: guest without email)" : withReplies ? "Sample (with replies)" : "Sample (no replies)");
     setExtra([]);
     setRGuest("");
     run(blob, []);
@@ -103,6 +103,7 @@ export default function Home() {
           <span className="muted small">No file handy?</span>
           <button onClick={() => loadSample(true)} disabled={busy}>Run sample with replies</button>
           <button onClick={() => loadSample(false)} disabled={busy}>Run sample, nobody replies</button>
+          <button onClick={() => loadSample(false, true)} disabled={busy}>Try a broken file</button>
           {busy && <span className="muted small">Processing…</span>}
         </div>
       </section>
@@ -164,7 +165,7 @@ export default function Home() {
                     {ok.guests.map((g) => <option key={g.guest_id} value={g.guest_id}>{g.guest_id} {g.name}</option>)}
                   </select>
                   <input type="number" min={0} value={rMinute} onChange={(e) => setRMinute(e.target.value)} aria-label="Minute" title="Minutes after the first email" />
-                  <textarea rows={1} placeholder='e.g. "Yes, will bring my wife. She is vegan."' value={rText} onChange={(e) => setRText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addReply(); } }} />
+                  <textarea rows={1} placeholder="Guest's reply, e.g. Yes, +1, vegan" value={rText} onChange={(e) => setRText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addReply(); } }} />
                   <button className="primary" onClick={addReply} disabled={busy || !rText.trim()}>Add</button>
                 </div>
                 {extra.length > 0 && (

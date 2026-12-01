@@ -25,9 +25,10 @@ export const SAMPLE_REPLIES = [
   ["G005", 25, "Yes, I'll be there. Vegan please."],
 ];
 
-export function buildWorkbook(withReplies: boolean): Uint8Array {
+export function buildWorkbook(withReplies: boolean, broken = false): Uint8Array {
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(SAMPLE_GUESTS), "Guests");
+  const guests = broken ? SAMPLE_GUESTS.map((r, i) => (i === 3 ? [r[0], r[1], "", r[3]] : r)) : SAMPLE_GUESTS;
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(guests), "Guests");
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(SAMPLE_EVENT), "Event");
   if (withReplies) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(SAMPLE_REPLIES), "Replies");
   return XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Uint8Array;
