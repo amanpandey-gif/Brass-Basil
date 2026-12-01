@@ -53,6 +53,14 @@ describe("production Postgres driver path", () => {
     const f = h.finalReport()[0];
     expect(f).toBe(["G001 | ATTENDING | 2", "G002 | NO_REPLY | 0", "G003 | NO_REPLY | 0", "", "Total headcount: 2", "", "Dietary requirements:", "Vegan: 2"].join("\n"));
     expect(h.subjects("host@host.test")).toEqual(["[EV-01] ESCALATION [G003]", "[EV-01] Final headcount"]);
+    const { getReports, getGuestDetail } = await import("../lib/desk");
+    const rep = await getReports(db);
+    expect(rep.runs[0].seats).toBe(2);
+    expect(rep.dietary).toEqual([{ category: "Vegan", n: 2 }]);
+    expect(rep.curve[10].pct).toBeGreaterThan(0);
+    const gd = await getGuestDetail(db, "G1@guest.test");
+    expect(gd?.history[0]).toMatchObject({ finalStatus: "ATTENDING", seats: 2 });
+    expect(gd?.thread.some((m) => m.direction === "in")).toBe(true);
     const dups = await db.query("select dedupe_key from messages where dedupe_key is not null group by dedupe_key having count(*) > 1");
     expect(dups).toHaveLength(0);
   });

@@ -1,9 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { ErrorBox, fmtLeft, ist, Ring, useNow, usePoll } from "./ui";
+import { ErrorBox, fmtLeft, ist, perDay, Ring, Spark, Thumb, useNow, usePoll } from "./ui";
 
-type RunSummary = { runId: string; eventId: string; eventName: string; status: string; startedAt: string; closesAt: string; closedAt: string | null; capacity: number; guests: number; attendingSeats: number; replied: number; vipSilent: number };
+type RunSummary = { runId: string; eventId: string; eventName: string; status: string; startedAt: string; closesAt: string; closedAt: string | null; capacity: number; guests: number; attendingSeats: number; finalSeats: number | null; replied: number; vipSilent: number };
 type Overview = {
   runs: RunSummary[];
   rejected: { id: string; eventId: string | null; eventName: string | null; fileName: string | null; errors: { message: string }[]; createdAt: string }[];
@@ -23,6 +23,10 @@ export default function Home() {
   const chasing = live.reduce((a, r) => a + (r.guests - r.replied), 0);
   const next = live[0];
   const recentBlocked = (data?.rejected || []).filter((x) => now - +new Date(x.createdAt) < 24 * 3600_000).slice(0, 3);
+  const closed = (data?.runs || []).filter((r) => r.status === "closed");
+  const replyRate = data?.totals?.invited ? Math.round((100 * data.totals.replied) / data.totals.invited) : 0;
+  const month = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).slice(0, 7);
+  const overThisMonth = closed.filter((r) => r.closedAt && new Date(r.closedAt).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).startsWith(month) && (r.finalSeats ?? 0) > r.capacity).length;
   const calls = [
     ...live.filter((r) => r.vipSilent > 0).map((r) => ({ key: r.runId, kind: "vip" as const, r })),
     ...recentBlocked.map((x) => ({ key: x.id, kind: "blocked" as const, x })),
@@ -85,9 +89,12 @@ export default function Home() {
       </div>
 
       <div className="grid g3 section">
-        <div className="stat"><div className="eyebrow">Headcounts delivered</div><div className="n">{data?.totals?.delivered ?? 0}</div></div>
-        <div className="stat"><div className="eyebrow">Guests replied</div><div className="n">{data?.totals?.invited ? Math.round((100 * data.totals.replied) / data.totals.invited) : 0}%</div></div>
-        <div className="stat"><div className="eyebrow">Guests chased by the team</div><div className="n">0</div></div>
+        <div className="stat row between"><div><div className="eyebrow">Headcounts delivered</div><div className="n">{closed.length}</div></div>
+          <Spark label="Headcounts delivered per day, last 8 days" values={perDay(closed, (r) => r.closedAt, (rs) => rs.length)} /></div>
+        <div className="stat row between"><div><div className="eyebrow">Guests replied</div><div className="n">{replyRate}%</div></div>
+          <Spark label="Reply rate per day, last 8 days" color="var(--green)" values={perDay(closed, (r) => r.closedAt, (rs) => { const g = rs.reduce((a, r) => a + r.guests, 0); return g ? Math.round((100 * rs.reduce((a, r) => a + r.replied, 0)) / g) : 0; })} /></div>
+        <div className="stat row between"><div><div className="eyebrow">Over-orders this month</div><div className="n">{overThisMonth}</div><div className="muted small">events over capacity</div></div>
+          <Spark label="Events over capacity per day, last 8 days" color="var(--coral)" values={perDay(closed, (r) => r.closedAt, (rs) => rs.filter((r) => (r.finalSeats ?? 0) > r.capacity).length)} /></div>
       </div>
 
       <div className="grid g-main section">
@@ -98,7 +105,8 @@ export default function Home() {
             {live.slice(1).map((r) => (
               <Link key={r.runId} href={`/events/${r.runId}`} className="card" style={{ display: "block", textDecoration: "none" }}>
                 <div className="row between">
-                  <div><span className="mono small" style={{ color: "var(--brass)" }}>{r.eventId}</span>{r.vipSilent ? <span className="small" style={{ color: "var(--brass)" }}> · {r.vipSilent} VIP silent</span> : null}
+                  <Thumb seed={r.eventId} />
+                  <div style={{ flex: 1 }}><span className="mono small" style={{ color: "var(--brass)" }}>{r.eventId}</span>{r.vipSilent ? <span className="small" style={{ color: "var(--brass)" }}> · {r.vipSilent} VIP silent</span> : null}
                     <div className="serif" style={{ fontSize: 20 }}>{r.eventName}</div></div>
                   <div style={{ textAlign: "right" }}><div className="serif" style={{ fontSize: 22 }}>{fmtLeft(+new Date(r.closesAt) - now)}</div><div className="muted small">{r.attendingSeats}/{r.capacity} seats</div></div>
                 </div>

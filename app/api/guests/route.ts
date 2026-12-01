@@ -1,12 +1,18 @@
+import { getGuestDetail } from "../../../lib/desk";
 import { errorJson, getCtx, json, kick } from "../../../lib/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
     const { db } = await getCtx();
     kick();
+    const email = new URL(req.url).searchParams.get("email");
+    if (email) {
+      const d = await getGuestDetail(db, email);
+      return d ? json(d) : json({ ok: false, error: "No guest with that email." }, 404);
+    }
     const rows = await db.query<Record<string, unknown>>(
       `select g.email, max(g.name) as name, bool_or(g.vip) as vip, count(*)::int as events,
          count(*) filter (where g.final_status='ATTENDING')::int as attended,

@@ -115,3 +115,65 @@ export function StatePill({ s }: { s: string }) {
 export function ErrorBox({ msg }: { msg: string }) {
   return <div className="call coral section" role="alert"><h3>Heads up</h3><div className="muted">{msg}</div></div>;
 }
+
+/** Tiny trend line; values plotted left→right. */
+export function Spark({ values, color = "var(--brass)", w = 160, h = 44, label }: { values: number[]; color?: string; w?: number; h?: number; label: string }) {
+  if (values.length < 2) return <svg width={w} height={h} role="img" aria-label={`${label}: not enough data yet`}><line x1="4" x2={w - 4} y1={h - 6} y2={h - 6} stroke="var(--line)" strokeWidth="2" strokeDasharray="4 4" /></svg>;
+  const max = Math.max(...values), min = Math.min(...values), span = max - min || 1;
+  const pts = values.map((v, i) => [4 + (i * (w - 8)) / (values.length - 1), h - 6 - ((v - min) / span) * (h - 12)]);
+  const last = pts[pts.length - 1];
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${label}: ${values.join(", ")}`}>
+      <polyline points={pts.map((p) => p.join(",")).join(" ")} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+      <circle cx={last[0]} cy={last[1]} r="3" fill={color} />
+    </svg>
+  );
+}
+
+export const DIET_COLORS: Record<string, string> = { Vegetarian: "#6fd39a", Vegan: "#8fb4e8", Jain: "#3f9a6a", "Gluten-free": "#e0b867", "Nut allergy": "#f08a63", "Dairy-free": "#c9a3e6", Halal: "#d7c49e", Other: "#9fb2a5", "None stated": "#2c4636" };
+
+export function Donut({ parts, size = 150, center }: { parts: { label: string; value: number; color: string }[]; size?: number; center: React.ReactNode }) {
+  const total = parts.reduce((a, p) => a + p.value, 0);
+  const r = size / 2 - 14, c = 2 * Math.PI * r;
+  let off = 0;
+  return (
+    <div style={{ position: "relative", width: size, height: size, flex: "none" }}>
+      <svg width={size} height={size} role="img" aria-label={parts.map((p) => `${p.label} ${p.value}`).join(", ")}>
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#1d3226" strokeWidth="18" />
+        {total > 0 && parts.filter((p) => p.value > 0).map((p) => {
+          const len = (c * p.value) / total;
+          const el = <circle key={p.label} cx={size / 2} cy={size / 2} r={r} fill="none" stroke={p.color} strokeWidth="18" strokeDasharray={`${Math.max(0, len - 2)} ${c}`} strokeDashoffset={-off} transform={`rotate(-90 ${size / 2} ${size / 2})`} />;
+          off += len;
+          return el;
+        })}
+      </svg>
+      <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", textAlign: "center" }}>{center}</div>
+    </div>
+  );
+}
+
+/** Decorative candle-lit table, tinted per event so lists are easy to scan. */
+export function Thumb({ seed, size = 64 }: { seed: string; size?: number }) {
+  const hues = ["#1f3a2a", "#2a2440", "#3a2a1f", "#1f2f3a", "#33301c"];
+  const bg = hues[[...seed].reduce((a, ch) => a + ch.charCodeAt(0), 0) % hues.length];
+  return (
+    <svg width={size} height={size * 0.78} viewBox="0 0 64 50" aria-hidden="true" style={{ borderRadius: 10, flex: "none" }}>
+      <rect width="64" height="50" fill={bg} />
+      <circle cx="12" cy="10" r="1" fill="#e0b867" opacity=".7" /><circle cx="52" cy="8" r="1" fill="#e0b867" opacity=".6" /><circle cx="44" cy="16" r=".8" fill="#e0b867" opacity=".5" />
+      <ellipse cx="32" cy="38" rx="25" ry="8" fill="#efe8d6" />
+      <rect x="31" y="18" width="2" height="14" fill="#efe8d6" /><ellipse cx="32" cy="16" rx="2.2" ry="3.2" fill="#e0b867" />
+      <circle cx="21" cy="38" r="3.2" fill="#fff" stroke="#d8cfb8" strokeWidth=".6" /><circle cx="32" cy="40" r="3.2" fill="#fff" stroke="#d8cfb8" strokeWidth=".6" /><circle cx="43" cy="38" r="3.2" fill="#fff" stroke="#d8cfb8" strokeWidth=".6" />
+    </svg>
+  );
+}
+
+/** Groups closed runs into the last `days` IST days and returns one number per day. */
+export function perDay<T>(items: T[], at: (t: T) => string | null | undefined, val: (ts: T[]) => number, days = 8): number[] {
+  const key = (d: Date) => d.toLocaleDateString("en-CA", { timeZone: TZ });
+  const out: number[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const k = key(new Date(Date.now() - i * 86400_000));
+    out.push(val(items.filter((t) => { const a = at(t); return a && key(new Date(a)) === k; })));
+  }
+  return out;
+}

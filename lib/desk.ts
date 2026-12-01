@@ -516,9 +516,10 @@ export async function getRunDetail(db: Db, runId: string) {
 }
 
 export async function listRuns(db: Db) {
-  const runs = await db.query<RunRow & { guests: number; attending_seats: number; replied: number; vip_silent: number }>(
+  const runs = await db.query<RunRow & { guests: number; attending_seats: number; final_seats: number | null; replied: number; vip_silent: number }>(
     `select r.*, (select count(*)::int from guests g where g.run_id=r.id) as guests,
        (select coalesce(sum(case when g.state='attending' then 1+g.plus_ones else 0 end),0)::int from guests g where g.run_id=r.id) as attending_seats,
+       (select sum(g.final_seats)::int from guests g where g.run_id=r.id) as final_seats,
        (select count(*)::int from guests g where g.run_id=r.id and g.replied) as replied,
        (select count(*)::int from guests g where g.run_id=r.id and g.vip and g.state in ('awaiting','clarifying')) as vip_silent
      from runs r order by r.created_at desc limit 200`);
@@ -534,4 +535,60 @@ export async function listRuns(db: Db) {
     `select (select count(*)::int from guests) as invited, (select count(*)::int from guests where replied) as replied,
        (select count(*)::int from runs where status='closed') as delivered`);
   return { runs, rejected, recent, totals: totals[0] };
+}
+
+
+/** One guest (by email) across events: history plus the latest conversation. */
+export async function getGuestDetail(db: Db, email: string) {
+  const e = email.trim().toLowerCase();
+  const history = await db.query<{ run_id: string; event_id: string; event_name: string; started_at: Date; status: string; state: string; final_status: string | null; final_seats: number | null; plus_ones: number; vip: boolean; name: string; dietary: { category: string; count: number }[]; replied: boolean; last_reply_at: Date | null; do_not_contact: boolean }>(
+    `select g.run_id, r.event_id, r.event_name, r.started_at, r.status, g.state, g.final_status, g.final_seats, g.plus_ones, g.vip, g.name, g.dietary, g.replied, g.last_reply_at, g.do_not_contact
+     from guests g join runs r on r.id=g.run_id where g.email=$1 and r.status <> 'superseded' order by r.started_at desc limit 50`, [e]);
+  if (!history.length) return null;
+  const latest = history[0];
+  const [{ guest_id }] = await db.query<{ guest_id: string }>("select guest_id from guests where run_id=$1 and email=$2", [latest.run_id, e]);
+  const thread = await db.query<{ direction: string; kind: string; body_text: string; parsed: { cleaned?: string } | null; created_at: Date; sent_at: Date | null; status: string }>(
+    "select direction, kind, body_text, parsed, created_at, sent_at, status from messages where run_id=$1 and guest_id=$2 and kind not in ('escalation','final') order by created_at", [latest.run_id, guest_id]);
+  const replyMins = history.filter((h) => h.last_reply_at).map((h) => (+new Date(h.last_reply_at!) - +new Date(h.started_at)) / 60000);
+  return {
+    email: e, name: latest.name, vip: history.some((h) => h.vip), invited: history.length,
+    attended: history.filter((h) => h.final_status === "ATTENDING").length,
+    avgReplyMinutes: replyMins.length ? Math.round(replyMins.reduce((a, b) => a + b, 0) / replyMins.length) : null,
+    usualPlusOnes: Math.round(history.filter((h) => h.state === "attending").reduce((a, h) => a + h.plus_ones, 0) / Math.max(1, history.filter((h) => h.state === "attending").length)),
+    dietary: latest.dietary, optedOut: history.some((h) => h.do_not_contact),
+    history: history.map((h) => ({ runId: h.run_id, eventId: h.event_id, eventName: h.event_name, startedAt: h.started_at, runStatus: h.status, state: h.state, finalStatus: h.final_status, seats: h.final_seats ?? (h.state === "attending" ? 1 + h.plus_ones : 0) })),
+    thread: thread.map((m) => ({ direction: m.direction, kind: m.kind, text: m.direction === "in" ? (m.parsed?.cleaned ?? m.body_text) : m.body_text, at: m.sent_at || m.created_at, status: m.status })),
+  };
+}
+
+/** Aggregates across closed events for the Reports tab. */
+export async function getReports(db: Db) {
+  const runs = await db.query<{ id: string; event_id: string; event_name: string; capacity: number; started_at: Date; closed_at: Date; window_min: string | number; gap_min: string | number; seats: number; guests: number; replied: number }>(
+    `select r.id, r.event_id, r.event_name, r.capacity, r.started_at, r.closed_at, r.window_min, r.gap_min,
+       coalesce((select sum(final_seats) from guests g where g.run_id=r.id),0)::int as seats,
+       (select count(*)::int from guests g where g.run_id=r.id) as guests,
+       (select count(*)::int from guests g where g.run_id=r.id and g.replied) as replied
+     from runs r where r.status='closed' order by r.closed_at desc limit 100`);
+  // Reply speed: share of guests whose FIRST reply arrived by each tenth of the window, averaged over events.
+  const firsts = await db.query<{ run_id: string; frac: number }>(
+    `select m.run_id, min(extract(epoch from (m.created_at - r.started_at)) / (r.window_min * 60)) as frac
+     from messages m join runs r on r.id=m.run_id
+     where r.status='closed' and m.direction='in' and m.status='received' group by m.run_id, m.guest_id`);
+  const curve = Array.from({ length: 11 }, (_, i) => {
+    const x = i / 10;
+    const per = runs.filter((r) => r.guests > 0).map((r) => firsts.filter((f) => f.run_id === r.id && Number(f.frac) <= x).length / r.guests);
+    return { x, pct: per.length ? Math.round((100 * per.reduce((a, b) => a + b, 0)) / per.length) : 0 };
+  });
+  const reminderMarks = runs.length ? [1, 2].map((k) => (k * Number(runs[0].gap_min)) / Number(runs[0].window_min)).filter((x) => x < 1) : [];
+  const diet = await db.query<{ category: string; n: number }>(
+    `select d->>'category' as category, sum(least((d->>'count')::int, g.final_seats))::int as n
+     from guests g join runs r on r.id=g.run_id, jsonb_array_elements(g.dietary) d
+     where r.status='closed' and g.final_status='ATTENDING' group by 1 order by 2 desc`);
+  const seatsTotal = runs.reduce((a, r) => a + r.seats, 0);
+  const stated = diet.reduce((a, d) => a + d.n, 0);
+  return {
+    runs: runs.map((r) => ({ runId: r.id, eventId: r.event_id, eventName: r.event_name, capacity: r.capacity, seats: r.seats, guests: r.guests, replied: r.replied, closedAt: r.closed_at })),
+    curve, reminderMarks, dietary: diet, seatsTotal, noneStated: Math.max(0, seatsTotal - stated),
+    overCapacity: runs.filter((r) => r.seats > r.capacity).length,
+  };
 }

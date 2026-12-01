@@ -52,7 +52,7 @@ export async function GET() {
     kick();
     const { runs, rejected, recent, totals } = await listRuns(ctx.db);
     return json({
-      runs: runs.map((r) => ({ runId: r.id, eventId: r.event_id, eventName: r.event_name, status: r.status, startedAt: r.started_at, closesAt: r.closes_at, closedAt: r.closed_at, capacity: r.capacity, guests: r.guests, attendingSeats: r.attending_seats, replied: r.replied, vipSilent: r.vip_silent })),
+      runs: runs.map((r) => ({ runId: r.id, eventId: r.event_id, eventName: r.event_name, status: r.status, startedAt: r.started_at, closesAt: r.closes_at, closedAt: r.closed_at, capacity: r.capacity, guests: r.guests, attendingSeats: r.attending_seats, finalSeats: r.final_seats, replied: r.replied, vipSilent: r.vip_silent })),
       rejected: rejected.map((x) => ({ id: x.id, eventId: x.event_id, eventName: x.event_name, fileName: x.file_name, errors: x.errors, createdAt: x.created_at })),
       recent: recent.map((x) => ({ at: x.at, runId: x.run_id, eventId: x.event_id, guestId: x.guest_id, name: x.name, text: x.text, reply: x.reply, kind: x.kind })),
       totals,

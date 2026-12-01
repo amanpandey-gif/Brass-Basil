@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
 import { ErrorBox, fmtLeft, ist, Ring, StatePill, Stepper, useNow, usePoll } from "../../ui";
 
@@ -56,6 +56,7 @@ function SeatMap({ guests, capacity, final }: { guests: Guest[]; capacity: numbe
 
 export default function EventPage() {
   const { runId } = useParams<{ runId: string }>();
+  const justUploaded = useSearchParams()?.get("new") === "1";
   const { data: d, error, loading } = usePoll<Detail>(`/api/events/${runId}`, 10_000);
   const now = useNow();
   const [filter, setFilter] = useState("all");
@@ -122,6 +123,34 @@ export default function EventPage() {
 
       <div className="section"><Stepper current={final ? 6 : d.status === "active" ? (c.emailsSent > 0 ? 3 : 2) : 3} /></div>
       {d.warnings?.length > 0 && <div className="call brass section"><h3>Notes on this file</h3>{d.warnings.map((w, i) => <div key={i} className="muted small">• {w}</div>)}</div>}
+
+      {d.status === "active" && (justUploaded || c.replied === 0) && (() => {
+        const checks = [
+          ["Guests and Event sheets found", true], [`${c.total} guest${c.total === 1 ? "" : "s"} on the list`, true], ["Every email is valid and unique", true],
+          ["Every guest ID is unique", true], ["Host email is valid", true], ["Capacity is a positive number", true],
+          ["Reminder gap shorter than the window", d.gapMinutes < d.windowMinutes],
+        ] as const;
+        const first = guests[0];
+        const inv = msgs.find((m) => m.kind === "invite" && m.guestId === first?.guestId);
+        return (
+          <div className="grid g2 section">
+            <div className="card">
+              <div className="row between"><h2 style={{ margin: 0 }}>File health</h2><span className={`pill ${checks.every((x) => x[1]) ? "p-green" : "p-brass"}`}>{checks.filter((x) => x[1]).length} of {checks.length} passed</span></div>
+              <div className="muted small" style={{ margin: "6px 0 8px" }}>{d.fileName || "Uploaded file"} · checked and started automatically</div>
+              <div className="grid g2" style={{ gap: 0 }}>{checks.map(([l, ok]) => <div key={l} className="check small"><span className={`ic ${ok ? "ok" : "no"}`}>{ok ? "✓" : "!"}</span>{l}</div>)}</div>
+              <div className="muted small" style={{ marginTop: 8 }}>Every subject starts <span className="mono" style={{ color: "var(--brass)" }}>[{d.eventId}]</span> · caterer never contacted</div>
+            </div>
+            <div className="card">
+              <h2>What {first?.name?.split(" ")[0] || "each guest"} received</h2>
+              {inv ? (<>
+                <div className="mono small" style={{ color: "var(--brass)" }}>{inv.subject}</div>
+                <div className="bubble us" style={{ margin: "10px 0 0", maxWidth: "100%" }}>{signoff(inv.body)}</div>
+                <div className="muted small" style={{ marginTop: 8 }}>{inv.status === "sent" ? `Sent ${ist(inv.sentAt)}` : inv.status === "skipped" ? "Not sent: example/test address" : "Sending…"} · every guest is greeted by name and gets a reply to whatever they write back.</div>
+              </>) : <p className="muted small">Preparing invitations…</p>}
+            </div>
+          </div>
+        );
+      })()}
 
       {final && escalations.map((e) => {
         const gid = e.subject.match(/\[(G[^\]]*|[^\]]+)\]$/)?.[1];
