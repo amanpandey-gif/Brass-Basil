@@ -6,13 +6,15 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 
+const within = <T,>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms))]);
 const short = (e: unknown) => String((e as Error)?.message || e).replace(/\s+/g, " ").slice(0, 160);
 
 export async function GET(req: Request) {
   let db = "ok";
   try {
-    const d = await getDb();
-    await d.query("select 1");
+    const d = await within(getDb(), 15_000, "database connect");
+    await within(d.query("select 1"), 5_000, "database query");
     if (isTemporaryDb()) db = "temporary (in-memory; set DATABASE_URL)";
   } catch (e) {
     db = `unavailable: ${short(e)}`;
@@ -29,21 +31,27 @@ export async function GET(req: Request) {
   // ?deep=1 actually logs in to Gmail (SMTP + IMAP) and calls Gemini once. Never returns secrets.
   if (new URL(req.url).searchParams.get("deep") === "1") {
     const checks: Record<string, string> = {};
+    const ok = (p: Promise<unknown>, what: string) => within(p, 12_000, what).then(() => "ok", (e) => `failed: ${short(e)}`);
+    const tasks: Promise<void>[] = [];
     if (mail.mailer instanceof GmailMailer) {
-      checks.smtp = await mail.mailer.verify().then(() => "ok", (e) => `failed: ${short(e)}`);
-      checks.imap = mail.inbox instanceof GmailInbox ? await mail.inbox.verify().then(() => "ok", (e) => `failed: ${short(e)}`) : "not configured";
+      tasks.push(ok(mail.mailer.verify(), "SMTP").then((r) => { checks.smtp = r; }));
+      if (mail.inbox instanceof GmailInbox) tasks.push(ok(mail.inbox.verify(), "IMAP").then((r) => { checks.imap = r; }));
     } else checks.gmail = "not configured (GMAIL_ADDRESS / GMAIL_APP_PASSWORD missing)";
     if (process.env.GEMINI_API_KEY) {
-      const c = await classifyReply("Yes, I'll come with my wife", { useLlm: true });
-      checks.gemini = c.source === "llm" ? `ok (${process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"})` : `fell back to rules: ${c.reason || "unknown"}`;
+      tasks.push(within(classifyReply("Yes, I'll come with my wife", { useLlm: true }), 12_000, "Gemini").then(
+        (c) => { checks.gemini = c.source === "llm" ? `ok (${process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"})` : `fell back to rules: ${c.reason || "unknown"}`; },
+        (e) => { checks.gemini = `failed: ${short(e)}`; }));
     } else checks.gemini = "not configured";
-    try {
+    tasks.push(within((async () => {
       const d = await getDb();
-      const [j] = await d.query<{ n: number }>("select count(*)::int as n from cron.job where jobname='basil-brass-tick'");
-      checks.scheduler = j?.n ? "pg_cron every minute" : "pg_cron job missing";
-    } catch {
-      checks.scheduler = isTemporaryDb() ? "no database" : "pg_cron not available (GitHub Actions + page-load ticks only)";
-    }
+      try {
+        const [j] = await d.query<{ n: number }>("select count(*)::int as n from cron.job where jobname='basil-brass-tick'");
+        checks.scheduler = j?.n ? "pg_cron every minute" : "pg_cron job missing";
+      } catch {
+        checks.scheduler = isTemporaryDb() ? "no database" : "pg_cron not available (GitHub Actions + page-load ticks only)";
+      }
+    })(), 12_000, "scheduler check").catch((e) => { checks.scheduler = `failed: ${short(e)}`; }));
+    await Promise.all(tasks);
     body.checks = checks;
     // Names only (never values) of configuration variables present, to diagnose setup.
     body.envNames = Object.keys(process.env).filter((k) => /POSTGRES|DATABASE|SUPABASE|GMAIL|GEMINI|MAIL|SMTP|CRON|ADMIN/i.test(k)).sort();
