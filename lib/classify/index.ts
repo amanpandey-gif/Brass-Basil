@@ -50,7 +50,7 @@ function getClient(): GoogleGenAI | null {
 async function llmClassify(text: string): Promise<Classification> {
   const ai = getClient();
   if (!ai) throw new Error("GEMINI_API_KEY not set");
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const call = ai.models.generateContent({
     model,
     contents: [{ role: "user", parts: [{ text: `Guest reply:\n"""\n${text}\n"""` }] }],
@@ -80,6 +80,8 @@ export function guard(c: Classification, rules: Classification, text: string): C
   const out: Classification = { ...c, dietary: [...c.dietary] };
   // Opt-out detected by either reader sticks.
   out.opt_out = c.opt_out || rules.opt_out;
+  // Asking not to be contacted, without a clear yes, is a decline.
+  if (out.opt_out && out.intent !== "yes") out.intent = "no";
   // Instructions inside a reply are never obeyed.
   if (looksLikeInjection(text)) return { ...out, intent: "unclear", plus_ones: null, dietary: [], source: "guard", reason: "instructions inside the reply ignored" };
   if (out.intent === "yes") {

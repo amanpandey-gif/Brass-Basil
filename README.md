@@ -119,7 +119,7 @@ npm run dev
 | Suite | Covers |
 |---|---|
 | [`tests/validate.test.ts`](tests/validate.test.ts) | RUBRIC D1–D13, robustness (unicode, title rows, formulas, caps) |
-| [`tests/replies.eval.test.ts`](tests/replies.eval.test.ts) | 53 reply cases in [`tests/replies.eval.json`](tests/replies.eval.json): 0 false "yes" allowed, ≥ 90% fully correct. `npm run eval` scores Gemini on the same set |
+| [`tests/replies.eval.test.ts`](tests/replies.eval.test.ts) | 53 reply cases in [`tests/replies.eval.json`](tests/replies.eval.json): 0 false "yes" allowed, ≥ 90% fully correct. `npm run eval` scores Gemini on the same set. Last Gemini run (`gemini-3.5-flash-lite`, free tier): 52/53 = 98.1%, 0 false yes; 4 calls hit the free quota and fell back to the rules as designed |
 | [`tests/simulation.test.ts`](tests/simulation.test.ts) | Every rule above as whole events, including overlapping ticks and retries |
 | [`tests/driver.test.ts`](tests/driver.test.ts) | The same flow through the production Postgres driver |
 
