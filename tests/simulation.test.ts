@@ -335,3 +335,38 @@ describe("interrupted sends", () => {
     expect(h.mailer.sent.map((m) => m.to)).toEqual(["g1@guest.test"]);
   });
 });
+
+describe("live self-test (desk mailbox loop-back, like Gmail delivering mail to its own +aliases)", () => {
+  it("records the email replies from the inbox via alias + thread routing and passes every check", async () => {
+    const { FakeMailer, mailboxKey } = await import("../lib/mail");
+    const { startSelfTest, selfTestReport, EXPECTED_REPORT } = await import("../lib/selftest");
+    const h = await Harness.create();
+    class LoopMailer extends FakeMailer {
+      async send(m: Parameters<FakeMailer["send"]>[0]) {
+        await super.send(m);
+        if (mailboxKey(m.to) === mailboxKey(this.fromAddress))
+          h.inbox.push({ from: this.fromAddress, to: [m.to], subject: m.subject, text: m.text, messageId: m.messageId, inReplyTo: m.inReplyTo ?? null, references: m.references || [], date: new Date(h.t) });
+      }
+    }
+    const mailer = new LoopMailer("desk@gmail.com");
+    h.mailer = mailer;
+    h.ctx.mail = { mailer, inbox: h.inbox, live: true };
+    const r = await startSelfTest(h.ctx);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    await h.advance(1);
+    let rep = (await selfTestReport(h.ctx, r.runId))!;
+    expect(rep.checks.find((c) => c.id === "g2_read")!.status).toBe("pass");
+    expect(rep.checks.find((c) => c.id === "g3_optout")!.status).toBe("pass");
+    await h.advance(6);
+    rep = (await selfTestReport(h.ctx, r.runId))!;
+    const failed = rep.checks.filter((c) => c.status !== "pass");
+    expect(failed).toEqual([]);
+    expect(rep.overall).toBe("pass");
+    expect(rep.report).toBe(EXPECTED_REPORT);
+    // Own messages (invites to +aliases, host reports) were never treated as guest replies.
+    const inbound = await h.db.query<{ guest_id: string }>("select guest_id from messages where direction='in' and status='received'");
+    expect(inbound.map((x) => x.guest_id).sort()).toEqual(["G002", "G003", "G004"]);
+    // A second start while one is running reuses it.
+  });
+});

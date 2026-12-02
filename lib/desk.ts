@@ -2,7 +2,7 @@ import { classifyReply, isAutoReply, type Classification } from "./classify";
 import { config } from "./config";
 import type { Db } from "./db";
 import * as T from "./emails";
-import { newMessageId, type IncomingMail, type MailSetup } from "./mail";
+import { mailboxKey, newMessageId, type IncomingMail, type MailSetup } from "./mail";
 import { formatReport, seat, type SeatGuest } from "./seating";
 import { validateWorkbook, type FileError, type ValidationResult } from "./validate";
 
@@ -209,19 +209,32 @@ async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled
 
 async function routeReply(ctx: Ctx, mail: IncomingMail): Promise<{ run: RunRow; guest: GuestRow } | null> {
   const { db } = ctx;
-  const cands = await db.query<GuestRow & { r_status: string; r_event: string; r_started: Date }>(
+  type Cand = GuestRow & { r_status: string; r_event: string; r_started: Date };
+  const recent = new Date(ctx.now().getTime() - 3 * 86400_000);
+  let cands = await db.query<Cand>(
     `select g.*, r.status as r_status, r.event_id as r_event, r.started_at as r_started from guests g join runs r on r.id=g.run_id
      where g.email=$1 and (r.status='active' or (r.status='closed' and r.closed_at > $2)) order by r.started_at desc`,
-    [mail.from, new Date(ctx.now().getTime() - 3 * 86400_000)],
+    [mail.from, recent],
   );
+  if (!cands.length) {
+    // Same mailbox under another spelling (Gmail dots / +tags), e.g. a guest listed as name+vip@gmail.com replying as name@gmail.com.
+    const domain = mail.from.split("@")[1] || "";
+    const key = mailboxKey(mail.from);
+    const sameDomain = await db.query<Cand>(
+      `select g.*, r.status as r_status, r.event_id as r_event, r.started_at as r_started from guests g join runs r on r.id=g.run_id
+       where g.email like $1 and (r.status='active' or (r.status='closed' and r.closed_at > $2)) order by r.started_at desc limit 2000`,
+      [`%@${domain === "googlemail.com" ? "gmail.com" : domain}`, recent],
+    );
+    cands = sameDomain.filter((c) => mailboxKey(c.email) === key);
+  }
   if (!cands.length) return null;
+  const refs = [mail.inReplyTo, ...mail.references].filter(Boolean) as string[];
   let pick = cands.length === 1 ? cands[0] : undefined;
-  if (!pick) {
-    const refs = [mail.inReplyTo, ...mail.references].filter(Boolean) as string[];
-    if (refs.length) {
-      const hits = await db.query<{ run_id: string }>("select run_id from messages where smtp_message_id = any($1::text[]) and run_id is not null", [refs]);
-      pick = cands.find((c) => hits.some((h) => h.run_id === c.run_id));
-    }
+  if (!pick && refs.length) {
+    // The thread says exactly which guest (and which event) this answers.
+    const hits = await db.query<{ run_id: string; guest_id: string | null }>(
+      "select run_id, guest_id from messages where smtp_message_id = any($1::text[]) and run_id is not null and direction='out'", [refs]);
+    pick = cands.find((c) => hits.some((h) => h.run_id === c.run_id && h.guest_id === c.guest_id)) || cands.find((c) => hits.some((h) => h.run_id === c.run_id));
   }
   if (!pick) {
     const ev = mail.subject.match(/\[([^\]]+)\]/)?.[1];
@@ -253,9 +266,18 @@ export async function handleInbound(ctx: Ctx, mail: IncomingMail): Promise<strin
       [runId, guestId, mail.to[0] || null, mail.from, mail.subject, mail.text.slice(0, 5000), mail.messageId, mail.inReplyTo || null, mail.references.join(" ") || null, JSON.stringify(parsed ?? null), status, now],
     );
 
-  if (!mail.from || mail.from === ctx.mail.mailer.fromAddress.toLowerCase()) {
+  if (!mail.from) {
     await markSeen(db);
-    return "own message";
+    return "no sender";
+  }
+  // Mail from the desk's own address is skipped only if the desk sent it (an invite to a +alias, a host report...).
+  // A message the account owner wrote themselves (e.g. replying as a guest listed under a +alias) is processed.
+  if (mailboxKey(mail.from) === mailboxKey(ctx.mail.mailer.fromAddress)) {
+    const ours = await db.query("select 1 from messages where smtp_message_id=$1 and direction='out' limit 1", [mail.messageId]);
+    if (ours.length || /^x-basil-brass/i.test(mail.autoSubmitted || "")) {
+      await markSeen(db);
+      return "own message";
+    }
   }
   if (mail.isBounce) {
     await db.tx(async (t) => {
@@ -370,9 +392,18 @@ async function pollInbox(ctx: Ctx): Promise<number> {
   const tagSet = tags.map((t) => `[${t.event_id.toLowerCase()}]`);
   const emails = await db.query<{ email: string }>(
     "select distinct g.email from guests g join runs r on r.id=g.run_id where r.status='active' or (r.status='closed' and r.closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
-  const guestSet = new Set(emails.map((e) => e.email));
-  const own = mail.mailer.fromAddress.toLowerCase();
-  const batch = await mail.inbox.fetch(new Date(r.since), Number(lock?.last_imap_uid || 0), 200, (from, subject) => from !== own && (guestSet.has(from) || tagSet.some((t) => subject.toLowerCase().includes(t))));
+  const guestSet = new Set(emails.map((e) => mailboxKey(e.email)));
+  const ownKey = mailboxKey(mail.mailer.fromAddress);
+  // Gmail-side filter: mail mentioning an open event in the subject, or from one of its guests (capped to keep the query short).
+  const fromTerms = [...new Set(emails.map((e) => e.email))].slice(0, 60).map((e) => `from:${e}`);
+  const subjTerms = tags.map((t) => `subject:"${t.event_id.replace(/"/g, "")}"`);
+  const gmailQuery = emails.length <= 60 ? `newer_than:3d {${[...subjTerms, ...fromTerms].join(" ")}}` : `newer_than:3d {${subjTerms.join(" ")}}`;
+  const batch = await mail.inbox.fetch(new Date(r.since), Number(lock?.last_imap_uid || 0), 200,
+    (from, subject) => {
+      const tagged = tagSet.some((t) => subject.toLowerCase().includes(t));
+      const k = mailboxKey(from);
+      return k === ownKey ? tagged : guestSet.has(k) || tagged;
+    }, gmailQuery);
   let n = 0;
   for (const m of batch.messages) {
     try {

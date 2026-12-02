@@ -78,7 +78,7 @@ export default function Reports() {
           {runs.length === 0 && <p className="muted small">No reports yet.</p>}
           {runs.slice(0, 12).map((r) => <div key={r.runId} className="row between" style={{ padding: "8px 0", borderBottom: "1px solid var(--line)" }}>
             <Link href={`/events/${r.runId}`} style={{ textDecoration: "none" }}><b>{r.eventName || r.eventId}</b><div className="muted small">{r.eventId} · {ist(r.closedAt, true)}</div></Link>
-            <a className="btn" href={`/api/events/${r.runId}/report`} target="_blank" rel="noreferrer" aria-label={`Download report for ${r.eventId}`}>{r.seats}/{r.capacity} ⤓</a></div>)}
+            <a className="btn" href={`/api/events/${r.runId}/csv`} download={`${r.eventId}-headcount.csv`} aria-label={`Download CSV for ${r.eventId}`}>{r.seats}/{r.capacity} · ⤓ CSV</a></div>)}
         </div>
       </div>
     </>

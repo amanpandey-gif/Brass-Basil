@@ -31,7 +31,7 @@ export default function Events() {
   return (
     <>
       <div className="row between"><div><h1>Events</h1><div className="muted">{live.length} collecting RSVPs right now</div></div>
-        <input className="search" placeholder="Search events" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search events" /></div>
+        <div className="row"><Link className="btn outline-gold" href="/selftest">Run live test</Link><input className="search" placeholder="Search events" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search events" /></div></div>
       {error && <ErrorBox msg={error} />}
       <div className="grid g3 section" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(160px,1fr))" }}>
         <div className="stat"><div className="n" style={{ color: "var(--green)" }}>{live.length}</div><div className="muted small">collecting RSVPs</div></div>

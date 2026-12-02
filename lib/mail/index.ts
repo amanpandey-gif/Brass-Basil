@@ -36,7 +36,17 @@ export interface Inbox {
    * New messages (UID > afterUid, received on/after `since`). Only messages whose sender passes `wanted`
    * (guests of open events, bounces) are downloaded in full; `maxUid` covers everything looked at.
    */
-  fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean): Promise<InboxBatch>;
+  fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean, gmailQuery?: string): Promise<InboxBatch>;
+}
+
+/** Same mailbox? Gmail ignores dots and +tags; other providers ignore +tags. */
+export function mailboxKey(addr: string): string {
+  const a = (addr || "").trim().toLowerCase();
+  const [local, domain] = a.split("@");
+  if (!domain) return a;
+  let l = local.split("+")[0];
+  if (domain === "gmail.com" || domain === "googlemail.com") l = l.replace(/\./g, "");
+  return `${l}@${domain === "googlemail.com" ? "gmail.com" : domain}`;
 }
 
 export function domainOf(addr: string): string {
@@ -144,7 +154,7 @@ export class GmailInbox implements Inbox {
     await c.connect();
     await c.logout().catch(() => {});
   }
-  async fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean): Promise<InboxBatch> {
+  async fetch(since: Date, afterUid: number, limit: number, wanted?: (from: string, subject: string) => boolean, gmailQuery?: string): Promise<InboxBatch> {
     const { ImapFlow } = await import("imapflow");
     const { simpleParser } = await import("mailparser");
     const client = new ImapFlow({ ...IMAP_TIMEOUTS, host: "imap.gmail.com", port: 993, secure: true, auth: { user: this.user, pass: this.password }, logger: false });
@@ -156,8 +166,25 @@ export class GmailInbox implements Inbox {
       const lock = await client.getMailboxLock("INBOX");
       try {
         const sinceDay = new Date(since.getTime() - 24 * 3600 * 1000);
-        const uids: number[] = ((await client.search({ since: sinceDay, uid: `${afterUid + 1}:*` }, { uid: true })) || []) as number[];
+        // Let Gmail filter on its side (only mail about open events), so the scan stays fast on a busy inbox.
+        let uids: number[] = [];
+        let allUids: number[] | null = null;
+        try {
+          if (!gmailQuery) throw new Error("no query");
+          // Read the inbox's high-water mark FIRST, then search only up to it: mail arriving mid-scan is left for the next tick.
+          // The mailbox was just selected, so its UIDNEXT is known without another round trip.
+          const next = Number((client as unknown as { mailbox?: { uidNext?: number } }).mailbox?.uidNext || 0);
+          const top = next ? next - 1 : 0;
+          if (top <= afterUid) { uids = []; allUids = null; }
+          else {
+            uids = ((await client.search({ uid: `${afterUid + 1}:${top}`, gmraw: gmailQuery }, { uid: true })) || []) as number[];
+            allUids = [top]; // advance past everything else up to `top` without downloading it
+          }
+        } catch {
+          uids = ((await client.search({ since: sinceDay, uid: `${afterUid + 1}:*` }, { uid: true })) || []) as number[];
+        }
         const fresh = uids.filter((u) => u > afterUid).sort((a, b) => a - b).slice(0, limit);
+        if (allUids && fresh.length < limit) maxUid = Math.max(maxUid, ...allUids.filter((u) => u > afterUid));
         if (fresh.length) {
           // 1) Cheap pass: sender only. Personal mail is skipped without downloading or marking it read.
           const keep: number[] = [];

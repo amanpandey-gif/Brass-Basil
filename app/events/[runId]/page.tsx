@@ -104,8 +104,7 @@ export default function EventPage() {
             <div className="muted">{d.eventName} · {outcome("ATTENDING")} guests + {total - outcome("ATTENDING")} plus-ones. Emailed to {d.hostEmail}. Check it, then pass it to the caterer.</div>
             <div className="row" style={{ marginTop: 14 }}>
               <button className="btn gold" onClick={copyCaterer}>⧉ Copy for caterer</button>
-              <a className="btn" href={`/api/events/${d.runId}/csv`}>⤓ Download CSV</a>
-              <a className="btn" href={`/api/events/${d.runId}/report`} target="_blank" rel="noreferrer">Report text</a>
+              <a className="btn" href={`/api/events/${d.runId}/csv`} download={`${d.eventId}-headcount.csv`}>⤓ Download CSV</a>
             </div>
           </div>
         </div>
