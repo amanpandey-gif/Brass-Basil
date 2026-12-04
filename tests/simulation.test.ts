@@ -342,7 +342,7 @@ describe("live self-test (desk mailbox loop-back, like Gmail delivering mail to 
     const { startSelfTest, selfTestReport, EXPECTED_REPORT } = await import("../lib/selftest");
     const h = await Harness.create();
     class LoopMailer extends FakeMailer {
-      async send(m: Parameters<FakeMailer["send"]>[0]) {
+      async send(m: import("../lib/mail").OutgoingMail) {
         await super.send(m);
         if (mailboxKey(m.to) === mailboxKey(this.fromAddress))
           h.inbox.push({ from: this.fromAddress, to: [m.to], subject: m.subject, text: m.text, messageId: m.messageId, inReplyTo: m.inReplyTo ?? null, references: m.references || [], date: new Date(h.t) });

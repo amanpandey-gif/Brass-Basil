@@ -74,6 +74,8 @@ export async function GET(req: Request) {
     if (u) {
       try {
         const h = new URL(u);
+        body.dbRegion = h.hostname.match(/^aws-\d+-([a-z]{2}-[a-z]+-\d)\.pooler/)?.[1] || h.hostname.split(".").slice(-3).join(".");
+        body.appRegion = process.env.VERCEL_REGION || "local";
         body.dbEndpoint = `${/pooler\.supabase\.com$/.test(h.hostname) ? "supabase pooler" : /\.supabase\.co$/.test(h.hostname) ? "supabase direct (IPv6; may not work on Vercel)" : "other"}, port ${h.port || "5432"}`;
       } catch {
         body.dbEndpoint = "unparseable connection string (check special characters in the password)";
