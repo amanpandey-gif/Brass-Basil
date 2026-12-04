@@ -17,7 +17,7 @@ function greeting() {
 }
 
 export default function Home() {
-  const { data, error, loading } = usePoll<Overview>("/api/events");
+  const { data, error, loading } = usePoll<Overview>("/api/events", 4_000);
   const { data: health } = usePoll<{ db: string; email: string }>("/api/health", 60_000);
   const setupGaps = health ? [health.email !== "gmail" && "emails are simulated, not delivered (Gmail not connected)", health.db !== "ok" && "data is kept in temporary memory (database not connected)"].filter(Boolean) : [];
   const now = useNow();

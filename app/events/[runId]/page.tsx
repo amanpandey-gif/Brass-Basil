@@ -57,7 +57,7 @@ function SeatMap({ guests, capacity, final }: { guests: Guest[]; capacity: numbe
 export default function EventPage() {
   const { runId } = useParams<{ runId: string }>();
   const justUploaded = useSearchParams()?.get("new") === "1";
-  const { data: d, error, loading } = usePoll<Detail>(`/api/events/${runId}`, 10_000);
+  const { data: d, error, loading } = usePoll<Detail>(`/api/events/${runId}`, 3_000);
   const now = useNow();
   const [filter, setFilter] = useState("all");
   const [convo, setConvo] = useState<string | null>(null);

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 export const TZ = "Asia/Kolkata";
 export const ist = (d: string | Date | null | undefined, withDate = false) =>
@@ -26,31 +26,49 @@ export function Nav() {
   );
 }
 
-/** Polls a JSON endpoint (default every 10 s). */
-export function usePoll<T>(url: string | null, ms = 10_000) {
+/**
+ * Live JSON data: refreshes every `ms` while the tab is visible, at once when you come back to it,
+ * and slows to every 30 s in the background. Keeps showing the last data while refreshing (no flicker).
+ */
+export function usePoll<T>(url: string | null, ms = 3_000) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const alive = useRef(true);
   useEffect(() => {
-    alive.current = true;
     if (!url) return;
-    let timer: ReturnType<typeof setTimeout>;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (alive) timer = setTimeout(load, typeof document !== "undefined" && document.hidden ? 30_000 : ms);
+    };
     const load = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const r = await fetch(url, { cache: "no-store" });
         const j = await r.json();
-        if (!alive.current) return;
+        if (!alive) return;
         if (!r.ok) setError(j?.error || `Error ${r.status}`);
         else { setData(j); setError(null); }
       } catch {
-        if (alive.current) setError("Can't reach the desk right now. Retrying…");
+        if (alive) setError("Can't reach the desk right now. Retrying…");
       } finally {
-        if (alive.current) { setLoading(false); timer = setTimeout(load, ms); }
+        inFlight = false;
+        if (alive) { setLoading(false); schedule(); }
       }
     };
+    const onVisible = () => { if (!document.hidden) load(); };
     load();
-    return () => { alive.current = false; clearTimeout(timer); };
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
   }, [url, ms]);
   return { data, error, loading };
 }

@@ -13,7 +13,7 @@ export default function SelfTest() {
   const [runId, setRunId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const { data } = usePoll<Rep>(`/api/selftest${runId ? `?runId=${runId}` : ""}`, 8000);
+  const { data } = usePoll<Rep>(`/api/selftest${runId ? `?runId=${runId}` : ""}`, 4000);
   const now = useNow();
 
   async function start() {

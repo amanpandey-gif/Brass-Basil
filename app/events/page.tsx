@@ -8,7 +8,7 @@ type R = { runId: string; eventId: string; eventName: string; status: string; st
 type O = { runs: R[]; rejected: { id: string; eventId: string | null; eventName: string | null; fileName: string | null; errors: { message: string }[]; createdAt: string }[] };
 
 export default function Events() {
-  const { data, error, loading } = usePoll<O>("/api/events");
+  const { data, error, loading } = usePoll<O>("/api/events", 5_000);
   const now = useNow();
   const [f, setF] = useState("all");
   const [q, setQ] = useState("");

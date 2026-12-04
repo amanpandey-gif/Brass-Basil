@@ -499,7 +499,7 @@ export async function closeDue(ctx: Ctx): Promise<number> {
 
 export type TickResult = { skipped?: string; inboxError?: string; inbound?: number; reminders?: number; closed?: number; sent?: number; cancelled?: number; failed?: number; ms?: number };
 
-export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number; budgetMs?: number; skipInbox?: boolean } = {}): Promise<TickResult> {
+export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: number; budgetMs?: number; skipInbox?: boolean; inboxTimeoutMs?: number } = {}): Promise<TickResult> {
   const { db } = ctx;
   const start = Date.now();
   const budget = opts.budgetMs ?? config.TICK_BUDGET_MS;
@@ -525,7 +525,7 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
     if (!opts.skipInbox) try {
       out.inbound = await Promise.race([
         pollInbox(ctx),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check timed out after 25s")), 25_000)),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`inbox check timed out after ${(opts.inboxTimeoutMs ?? 25_000) / 1000}s`)), opts.inboxTimeoutMs ?? 25_000)),
       ]);
     } catch (e) {
       out.inboxError = (e as Error).message.slice(0, 300);
@@ -545,13 +545,16 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
 
 export async function getRunDetail(db: Db, runId: string) {
   if (!/^[0-9a-f-]{36}$/i.test(runId)) return null;
-  const [run] = await db.query<RunRow>("select * from runs where id=$1", [runId]);
+  // All four reads in parallel: one round trip's wait instead of four.
+  const [[run], guests, messages, activity] = await Promise.all([
+    db.query<RunRow>("select * from runs where id=$1", [runId]),
+    db.query<GuestRow>("select * from guests where run_id=$1 order by row_order", [runId]),
+    db.query<MessageRow>(
+      "select id, run_id, guest_id, direction, kind, to_email, from_email, subject, body_text, status, error, created_at, sent_at, parsed from messages where run_id=$1 order by created_at, priority", [runId]),
+    db.query<{ at: Date; type: string; detail: string; guest_id: string | null }>(
+      "select at, type, detail, guest_id from event_log where run_id=$1 order by at desc, id desc limit 200", [runId]),
+  ]);
   if (!run) return null;
-  const guests = await db.query<GuestRow>("select * from guests where run_id=$1 order by row_order", [runId]);
-  const messages = await db.query<MessageRow>(
-    "select id, run_id, guest_id, direction, kind, to_email, from_email, subject, body_text, status, error, created_at, sent_at, parsed from messages where run_id=$1 order by created_at, priority", [runId]);
-  const activity = await db.query<{ at: Date; type: string; detail: string; guest_id: string | null }>(
-    "select at, type, detail, guest_id from event_log where run_id=$1 order by at desc, id desc limit 200", [runId]);
   const counts = {
     total: guests.length,
     attending: guests.filter((g) => g.state === "attending").length,
@@ -577,24 +580,25 @@ export async function getRunDetail(db: Db, runId: string) {
 }
 
 export async function listRuns(db: Db) {
-  const runs = await db.query<RunRow & { guests: number; attending_seats: number; final_seats: number | null; replied: number; vip_silent: number }>(
+  const runsQ = db.query<RunRow & { guests: number; attending_seats: number; final_seats: number | null; replied: number; vip_silent: number }>(
     `select r.*, (select count(*)::int from guests g where g.run_id=r.id) as guests,
        (select coalesce(sum(case when g.state='attending' then 1+g.plus_ones else 0 end),0)::int from guests g where g.run_id=r.id) as attending_seats,
        (select sum(g.final_seats)::int from guests g where g.run_id=r.id) as final_seats,
        (select count(*)::int from guests g where g.run_id=r.id and g.replied) as replied,
        (select count(*)::int from guests g where g.run_id=r.id and g.vip and g.state in ('awaiting','clarifying')) as vip_silent
      from runs r order by r.created_at desc limit 200`);
-  const rejected = await db.query<{ id: string; event_id: string | null; event_name: string | null; host_email: string | null; file_name: string | null; errors: FileError[]; created_at: Date }>(
+  const rejectedQ = db.query<{ id: string; event_id: string | null; event_name: string | null; host_email: string | null; file_name: string | null; errors: FileError[]; created_at: Date }>(
     "select * from rejected_uploads order by created_at desc limit 20");
-  const recent = await db.query<{ at: Date; run_id: string; event_id: string; guest_id: string; name: string; text: string; reply: string | null; kind: string | null }>(
+  const recentQ = db.query<{ at: Date; run_id: string; event_id: string; guest_id: string; name: string; text: string; reply: string | null; kind: string | null }>(
     `select m.created_at as at, m.run_id, r.event_id, m.guest_id, g.name, coalesce(m.parsed->>'cleaned', m.body_text) as text,
        (select o.body_text from messages o where o.run_id=m.run_id and o.guest_id=m.guest_id and o.direction='out' and o.kind in ('ack','clarify','note') and o.created_at >= m.created_at order by o.created_at limit 1) as reply,
        (select o.kind from messages o where o.run_id=m.run_id and o.guest_id=m.guest_id and o.direction='out' and o.kind in ('ack','clarify','note') and o.created_at >= m.created_at order by o.created_at limit 1) as kind
      from messages m join runs r on r.id=m.run_id left join guests g on g.run_id=m.run_id and g.guest_id=m.guest_id
      where m.direction='in' and m.status='received' order by m.created_at desc limit 8`);
-  const totals = await db.query<{ invited: number; replied: number; delivered: number }>(
+  const totalsQ = db.query<{ invited: number; replied: number; delivered: number }>(
     `select (select count(*)::int from guests) as invited, (select count(*)::int from guests where replied) as replied,
        (select count(*)::int from runs where status='closed') as delivered`);
+  const [runs, rejected, recent, totals] = await Promise.all([runsQ, rejectedQ, recentQ, totalsQ]);
   return { runs, rejected, recent, totals: totals[0] };
 }
 

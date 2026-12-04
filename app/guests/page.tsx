@@ -14,10 +14,16 @@ type Detail = {
 
 const initials = (n: string, e: string) => (n || e).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0]!.toUpperCase()).join("");
 
-function Panel({ email }: { email: string }) {
-  const { data: d, error } = usePoll<Detail>(`/api/guests?email=${encodeURIComponent(email)}`, 20_000);
-  if (error) return <div className="card"><ErrorBox msg={error} /></div>;
-  if (!d) return <div className="card muted small">Loading…</div>;
+function Panel({ email, seed }: { email: string; seed?: G }) {
+  const { data: fetched, error } = usePoll<Detail>(`/api/guests?email=${encodeURIComponent(email)}`, 5_000);
+  // Draw at once from the list row; history and the thread fill in when the detail arrives.
+  const d: Detail | null = fetched && fetched.email === email ? fetched : seed ? {
+    email: seed.email, name: seed.name, vip: seed.vip, invited: seed.events, attended: seed.attended, avgReplyMinutes: null,
+    usualPlusOnes: 0, dietary: seed.dietary || [], optedOut: seed.opted_out, history: [], thread: [],
+  } : null;
+  const partial = !(fetched && fetched.email === email);
+  if (error && !d) return <div className="card"><ErrorBox msg={error} /></div>;
+  if (!d) return <div className="card muted small">Select a guest.</div>;
   const lastIn = [...d.thread].reverse().find((m) => m.direction === "in");
   const lastOut = lastIn ? d.thread.find((m) => m.direction === "out" && ["ack", "clarify", "note"].includes(m.kind) && +new Date(m.at) >= +new Date(lastIn.at)) : null;
   return (
@@ -38,6 +44,7 @@ function Panel({ email }: { email: string }) {
         <div className="stat" style={{ padding: 10 }}><div className="n" style={{ fontSize: 26 }}>{d.avgReplyMinutes === null ? "—" : `${d.avgReplyMinutes}m`}</div><div className="muted small">avg reply</div></div>
       </div>
       <div className="eyebrow section">History</div>
+      {partial && <div className="muted small">Fetching history…</div>}
       {d.history.map((h) => (
         <Link key={h.runId} href={`/events/${h.runId}`} className="row between" style={{ padding: "8px 0", borderBottom: "1px solid var(--line)", textDecoration: "none" }}>
           <div><div>{h.eventName || h.eventId}</div><div className="muted small">{h.eventId} · {ist(h.startedAt, true)}</div></div>
@@ -55,7 +62,7 @@ function Panel({ email }: { email: string }) {
 }
 
 export default function Guests() {
-  const { data, error, loading } = usePoll<{ guests: G[] }>("/api/guests", 20_000);
+  const { data, error, loading } = usePoll<{ guests: G[] }>("/api/guests", 5_000);
   const [q, setQ] = useState("");
   const [f, setF] = useState("all");
   const [sel, setSel] = useState<string | null>(null);
@@ -85,7 +92,7 @@ export default function Guests() {
                   <td className="small">{g.opted_out ? <span className="pill p-grey">Opted out</span> : <><StatePill s={l.st} /> <span className="muted">{l.ev}</span></>}</td>
                   <td className="small">{(g.dietary || []).map((d) => d.category).join(", ") || "—"}</td></tr>); })}</tbody></table></div>)}
         </div>
-        {sel ? <Panel email={sel} /> : <div className="card muted small">Select a guest to see their history.</div>}
+        {sel ? <Panel email={sel} seed={all.find((g) => g.email === sel)} /> : <div className="card muted small">Select a guest to see their history.</div>}
       </div>
     </>
   );

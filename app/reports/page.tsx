@@ -27,7 +27,7 @@ function ReplyCurve({ curve, marks }: { curve: Rep["curve"]; marks: number[] }) 
 }
 
 export default function Reports() {
-  const { data, error, loading } = usePoll<Rep>("/api/reports", 30_000);
+  const { data, error, loading } = usePoll<Rep>("/api/reports", 15_000);
   const runs = data?.runs || [];
   const guests = runs.reduce((a, r) => a + r.guests, 0);
   const replied = runs.reduce((a, r) => a + r.replied, 0);

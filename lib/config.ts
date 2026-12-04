@@ -39,7 +39,7 @@ export const config = {
   SEND_RETRIES: 3,
 
   /** Lazy ticks (from page/API reads) run at most this often. */
-  LAZY_TICK_MIN_INTERVAL_MS: 20_000,
+  LAZY_TICK_MIN_INTERVAL_MS: 15_000,
 
   DIETARY_CATEGORIES: ["Vegetarian", "Vegan", "Jain", "Gluten-free", "Nut allergy", "Dairy-free", "Halal", "Other"] as const,
 
