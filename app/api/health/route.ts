@@ -62,6 +62,13 @@ export async function GET(req: Request) {
     body.checks = checks;
     try {
       const d = await getDb();
+      body.dbSessions = await within(d.query(
+        `select state, wait_event_type as wait, left(regexp_replace(query, '\\s+', ' ', 'g'), 70) as query, round(extract(epoch from now() - coalesce(query_start, state_change)))::int as secs
+         from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and usename = current_user
+         order by secs desc nulls last limit 12`), 5_000, "session list");
+    } catch (e) { body.dbSessions = `unavailable: ${short(e)}`; }
+    try {
+      const d = await getDb();
       const [e] = await d.query<{ at: Date; detail: string }>("select at, detail from event_log where type='inbox_error' order by at desc limit 1");
       const [t] = await d.query<{ last_tick_at: Date }>("select last_tick_at from tick_lock where id=1");
       body.lastTickAt = t?.last_tick_at ?? null;
