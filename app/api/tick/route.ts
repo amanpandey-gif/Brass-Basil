@@ -13,7 +13,7 @@ async function handle(req: Request) {
   try {
     const ctx = await getCtx();
     // Unsigned calls (e.g. the GitHub Actions backup) run the same throttled tick that page loads trigger.
-    const r = await tick(ctx, trusted ? { source: "cron" } : { source: "public", minIntervalMs: config.LAZY_TICK_MIN_INTERVAL_MS });
+    const r = await tick(ctx, trusted ? { source: "cron" } : { source: "public", minIntervalMs: 8_000 });
     return json({ ok: true, trusted, ...r });
   } catch (e) {
     return errorJson(e);

@@ -32,6 +32,9 @@ export function databaseUrl(): string | null {
   }
 }
 
+/** pg_cron 1.5+ accepts second-level schedules; replies are read and events closed within ~15 s. */
+const CRON_SCHEDULE = "15 seconds";
+
 /** Clears database sessions abandoned mid-transaction (e.g. a serverless function frozen by its time limit). */
 async function clearAbandonedSessions(db: Db): Promise<void> {
   try {
@@ -48,7 +51,8 @@ async function schemaComplete(db: Db): Promise<boolean> {
   const [r] = await db.query<{ ok: boolean }>(
     `select to_regclass('public.tick_lock') is not null and to_regclass('public.rejected_uploads') is not null
        and to_regclass('public.guests_rsvp_token_idx') is not null
-       and exists (select 1 from information_schema.columns where table_name='guests' and column_name='rsvp_token') as ok`);
+       and exists (select 1 from information_schema.columns where table_name='guests' and column_name='rsvp_token')
+       and exists (select 1 from information_schema.columns where table_name='tick_lock' and column_name='last_inbox_ok_at') as ok`);
   return !!r?.ok;
 }
 
@@ -71,8 +75,15 @@ async function ensureSetup(db: Db): Promise<void> {
   const host = process.env.APP_URL || (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : "");
   if (!host) return;
   try {
-    const [job] = await db.query<{ n: number }>("select count(*)::int as n from cron.job where jobname='basil-brass-tick'");
-    if (job?.n) return;
+    const [job] = await db.query<{ jobid: number; schedule: string }>("select jobid, schedule from cron.job where jobname='basil-brass-tick'");
+    if (job) {
+      if (job.schedule !== CRON_SCHEDULE) {
+        await db.query("select cron.alter_job($1, schedule := $2)", [job.jobid, CRON_SCHEDULE])
+          .then(() => db.query("insert into event_log (type, detail) values ('setup', $1)", [`Scheduler now runs every ${CRON_SCHEDULE}.`]))
+          .catch(() => {});
+      }
+      return;
+    }
   } catch {
     try {
       await db.query("create extension if not exists pg_cron");
@@ -82,7 +93,7 @@ async function ensureSetup(db: Db): Promise<void> {
     await db.query("create extension if not exists pg_net");
     const secret = (process.env.CRON_SECRET || "").replace(/'/g, "''");
     const cmd = `select net.http_post(url := '${host}/api/tick', headers := jsonb_build_object('x-cron-secret', '${secret}', 'content-type', 'application/json'), body := '{}'::jsonb, timeout_milliseconds := 58000)`;
-    await db.query("select cron.schedule('basil-brass-tick', '* * * * *', $1)", [cmd]);
+    await db.query("select cron.schedule('basil-brass-tick', $2, $1)", [cmd, CRON_SCHEDULE]).catch(() => db.query("select cron.schedule('basil-brass-tick', '* * * * *', $1)", [cmd]));
     await db.query("insert into event_log (type, detail) values ('setup', $1)", [`Scheduled pg_cron every minute → ${host}/api/tick`]);
   } catch (e) {
     await db.query("insert into event_log (type, detail) values ('setup', $1)", [`pg_cron scheduling failed: ${(e as Error).message.slice(0, 200)}`]).catch(() => {});

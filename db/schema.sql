@@ -115,3 +115,7 @@ create table if not exists rejected_uploads (
 -- Private per-guest link for the RSVP page (added after first release; safe to re-run).
 alter table guests add column if not exists rsvp_token text not null default replace(gen_random_uuid()::text, '-', '');
 create unique index if not exists guests_rsvp_token_idx on guests (rsvp_token);
+
+-- When the inbox was last read successfully (separate from page-load ticks), so closing waits for fresh replies.
+alter table tick_lock add column if not exists last_inbox_at timestamptz not null default 'epoch';
+alter table tick_lock add column if not exists last_inbox_ok_at timestamptz not null default 'epoch';

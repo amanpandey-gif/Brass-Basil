@@ -302,7 +302,10 @@ export async function handleInbound(ctx: Ctx, mail: IncomingMail): Promise<strin
   }
   const { run, guest } = route;
 
-  if (run.status !== "active" || now >= new Date(run.closes_at)) {
+  // A reply counts if the guest sent it before the deadline (by the email's own date), even if we read it a little later,
+  // as long as the event hasn't closed yet. Clock skew in the Date header is limited to `now`.
+  const sentAt = mail.date && !isNaN(+new Date(mail.date)) ? new Date(Math.min(+new Date(mail.date), +now)) : now;
+  if (run.status !== "active" || sentAt > new Date(run.closes_at)) {
     await db.tx(async (t) => {
       if (!(await markSeen(t)).length) return;
       await storeIn(t, run.id, guest.guest_id, "ignored", { reason: "after close" });
@@ -384,7 +387,7 @@ async function pollInbox(ctx: Ctx): Promise<number> {
   const { db, mail } = ctx;
   if (!mail.inbox) return 0;
   const [r] = await db.query<{ since: Date | null }>(
-    "select min(started_at) as since from runs where status='active' or (status='closed' and closed_at > $1)", [new Date(ctx.now().getTime() - 6 * 3600_000)]);
+    "select min(started_at) as since from runs where status='active' or (status='closed' and closed_at > $1)", [new Date(ctx.now().getTime() - 15 * 60_000)]);
   if (!r?.since) return 0;
   const [lock] = await db.query<{ last_imap_uid: string | number }>("select last_imap_uid from tick_lock where id=1");
   const tags = await db.query<{ event_id: string }>(
@@ -489,7 +492,13 @@ export async function closeRun(ctx: Ctx, runId: string): Promise<boolean> {
 }
 
 export async function closeDue(ctx: Ctx): Promise<number> {
-  const due = await ctx.db.query<{ id: string }>("select id from runs where status='active' and closes_at <= $1 order by closes_at", [ctx.now()]);
+  // Close only once the inbox has been read at or after the deadline, so replies sent in time are counted.
+  // If the inbox can't be read, close anyway 3 minutes after the deadline.
+  const [lk] = await ctx.db.query<{ last_inbox_ok_at: Date }>("select last_inbox_ok_at from tick_lock where id=1");
+  const inboxAt = ctx.mail.inbox ? new Date(lk?.last_inbox_ok_at ?? 0) : ctx.now();
+  const due = await ctx.db.query<{ id: string }>(
+    "select id from runs where status='active' and closes_at <= $1 and (closes_at <= $2 or closes_at <= $3) order by closes_at",
+    [ctx.now(), inboxAt, new Date(ctx.now().getTime() - 3 * 60_000)]);
   let n = 0;
   for (const d of due) if (await closeRun(ctx, d.id)) n++;
   return n;
@@ -509,24 +518,43 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
   const lockArgs: unknown[] = [new Date(now.getTime() + budget + 10_000), holder, now];
   let cond = "locked_until < $3";
   if (opts.minIntervalMs) {
-    cond += " and last_tick_at < $4";
+    // Page-load ticks throttle on their own timestamp; inbox ticks throttle on the inbox timestamp,
+    // so frequent page loads can never starve the inbox (they used to share one timer).
+    cond += opts.skipInbox ? " and last_tick_at < $4" : " and last_inbox_at < $4";
     lockArgs.push(new Date(now.getTime() - opts.minIntervalMs));
   }
-  const got = await db.query(`update tick_lock set locked_until=$1, holder=$2, last_tick_at=$3 where id=1 and ${cond} returning id`, lockArgs);
+  const setCol = opts.skipInbox ? "last_tick_at=$3" : "last_tick_at=$3, last_inbox_at=$3";
+  let got = await db.query(`update tick_lock set locked_until=$1, holder=$2, ${setCol} where id=1 and ${cond} returning id`, lockArgs);
+  // A scheduler (inbox) tick waits briefly for a running page-load tick instead of giving up.
+  for (let i = 0; !got.length && !opts.skipInbox && i < 16; i++) {
+    const [row] = await db.query<{ busy: boolean; recent: boolean }>(
+      "select locked_until >= $1 as busy, last_inbox_at >= $2 as recent from tick_lock where id=1", [ctx.now(), opts.minIntervalMs ? new Date(now.getTime() - opts.minIntervalMs) : new Date(0)]);
+    if (!row?.busy || row.recent) break;
+    await new Promise((r) => setTimeout(r, 500));
+    got = await db.query(`update tick_lock set locked_until=$1, holder=$2, ${setCol} where id=1 and ${cond} returning id`, lockArgs);
+  }
   if (!got.length) return { skipped: "another tick is running or ran recently" };
   const out: TickResult = {};
   try {
     // An email whose send was cut off (function stopped mid-send) is retried after 3 minutes.
     const stuck = await db.query<{ id: string }>(
-      "update messages set status='queued', error='retry: previous send was interrupted' where direction='out' and status='sending' and send_after < $1 and attempts < $2 returning id",
+      `update messages set status='queued', error='retry: previous send was interrupted' where direction='out' and status='sending' and send_after < $1 and attempts < $2
+         and kind in ('invite','final','escalation','file_error','confirm','waitlist') returning id`,
       [new Date(now.getTime() - 3 * 60_000), config.SEND_RETRIES]);
+    // Anything else cut off mid-send may already have gone out; never risk sending it twice.
+    await db.query(`update messages set status='failed', error='interrupted mid-send; not retried to avoid a duplicate'
+      where direction='out' and status='sending' and send_after < $1 and kind not in ('invite','final','escalation','file_error','confirm','waitlist')`,
+      [new Date(now.getTime() - 3 * 60_000)]);
     if (stuck.length) await log(db, null, "send_retry", `${stuck.length} interrupted email(s) queued again.`, null, now);
     // The inbox step is capped so reminders, closing and sending always run even if Gmail IMAP is slow.
     if (!opts.skipInbox) try {
+      const readStart = ctx.now();
       out.inbound = await Promise.race([
         pollInbox(ctx),
         new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`inbox check timed out after ${(opts.inboxTimeoutMs ?? 25_000) / 1000}s`)), opts.inboxTimeoutMs ?? 25_000)),
       ]);
+      // Everything that had arrived by `readStart` has now been read.
+      await db.query("update tick_lock set last_inbox_ok_at=greatest(last_inbox_ok_at,$1) where id=1", [readStart]);
     } catch (e) {
       out.inboxError = (e as Error).message.slice(0, 300);
       await log(db, null, "inbox_error", out.inboxError).catch(() => {});

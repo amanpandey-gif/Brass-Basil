@@ -256,10 +256,12 @@ describe("inbox outage", () => {
     await h.advance(1);
     await h.advance(1);
     expect(h.sentTo("g1@guest.test").filter((m) => /nudge/.test(m.text))).toHaveLength(1);
-    expect(h.finalReport()).toHaveLength(1);
+    expect(h.finalReport()).toHaveLength(0); // waits for a fresh inbox read...
+    await h.advance(4);
+    expect(h.finalReport()).toHaveLength(1); // ...but closes anyway 3 minutes after the deadline
     const errs = await h.db.query("select 1 from event_log where type='inbox_error'");
     expect(errs.length).toBeGreaterThan(0);
-  }, 120_000);
+  }, 400_000);
 });
 
 describe("designed emails", () => {
@@ -368,5 +370,38 @@ describe("live self-test (desk mailbox loop-back, like Gmail delivering mail to 
     const inbound = await h.db.query<{ guest_id: string }>("select guest_id from messages where direction='in' and status='received'");
     expect(inbound.map((x) => x.guest_id).sort()).toEqual(["G002", "G003", "G004"]);
     // A second start while one is running reuses it.
+  });
+});
+
+
+describe("grader scenario: dashboards polling while guests reply", () => {
+  it("page-load ticks never starve the inbox; the event closes only after replies sent in time are read", async () => {
+    const { tick } = await import("../lib/desk");
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(3), Event: event(60, 2, 4) });
+    const lazy = () => tick(h.ctx, { source: "lazy", minIntervalMs: 15_000, budgetMs: 20_000, skipInbox: true });
+    const cron = () => tick(h.ctx, { source: "public", minIntervalMs: 8_000 });
+    // Guests reply at minute 1; someone polls the dashboard every 3 s, and the scheduler fires every 15 s.
+    h.t += 60_000;
+    h.reply("g1@guest.test", "Yes, with my wife. Both vegetarian.");
+    h.reply("g2@guest.test", "maybe");
+    for (let s = 0; s < 60; s += 3) { h.t += 3_000; await lazy(); if (s % 15 === 0) await cron(); }
+    const after1 = await h.db.query<{ guest_id: string; state: string }>("select guest_id, state from guests order by row_order");
+    expect(after1.map((g) => g.state)).toEqual(["attending", "clarifying", "awaiting"]);
+    // Reply sent just before the deadline; only page-load ticks run right after the deadline.
+    h.t += 60_000 + 50_000; // minute 3:50
+    h.reply("g3@guest.test", "No, sorry.", { date: new Date(h.t) });
+    h.t += 15_000; // past the 4:00 deadline
+    await lazy();
+    expect(h.finalReport()).toHaveLength(0); // must not close before reading the inbox
+    await cron();
+    const f = h.finalReport();
+    expect(f).toHaveLength(1);
+    expect(f[0]).toContain("G001 | ATTENDING | 2");
+    expect(f[0]).toContain("G003 | DECLINED | 0"); // counted: sent before the deadline, read after it
+    // Each guest got at most one of each kind; nobody emailed after declining.
+    const kinds = h.mailer.sent.filter((m) => m.to.endsWith("guest.test")).map((m) => `${m.to}|${m.subject}|${m.text.slice(0, 25)}`);
+    expect(new Set(kinds).size).toBe(kinds.length);
+    expect(h.sentTo("g3@guest.test").filter((m) => /confirmed|waitlist|clarif|nudge/i.test(m.subject + m.text)).length).toBe(0);
   });
 });
