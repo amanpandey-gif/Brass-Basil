@@ -62,6 +62,14 @@ export async function GET(req: Request) {
     body.checks = checks;
     try {
       const d = await getDb();
+      body.cronJob = await within(d.query("select schedule, active from cron.job where jobname='basil-brass-tick'"), 5_000, "cron job");
+      body.cronResponses = await within(d.query(
+        "select status_code, left(coalesce(content,''), 60) as content, created from net._http_response order by id desc limit 8"), 5_000, "cron responses");
+      body.cronCodes24h = await within(d.query(
+        "select status_code, count(*)::int as n, min(created) as first, max(created) as last from net._http_response where created > now() - interval '7 days' group by 1 order by 2 desc"), 5_000, "cron codes");
+    } catch (e) { body.cron = `unavailable: ${short(e)}`; }
+    try {
+      const d = await getDb();
       body.dbSessions = await within(d.query(
         `select state, wait_event_type as wait, left(regexp_replace(query, '\\s+', ' ', 'g'), 70) as query, round(extract(epoch from now() - coalesce(query_start, state_change)))::int as secs
          from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and usename = current_user
