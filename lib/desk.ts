@@ -6,7 +6,8 @@ import { mailboxKey, newMessageId, type IncomingMail, type MailSetup } from "./m
 import { formatReport, seat, type SeatGuest } from "./seating";
 import { validateWorkbook, type FileError, type ValidationResult } from "./validate";
 
-export type Ctx = { db: Db; mail: MailSetup; now: () => Date; useLlm?: boolean };
+export type Ctx = { db: Db; mail: MailSetup; now: () => Date; useLlm?: boolean; sleep?: (ms: number) => Promise<void> };
+const sleepFor = (ctx: Ctx, ms: number) => (ctx.sleep ? ctx.sleep(ms) : new Promise<void>((r) => setTimeout(r, ms)));
 
 export type RunRow = {
   id: string; event_id: string; event_name: string; capacity: number; host_email: string;
@@ -181,8 +182,19 @@ async function sendOne(ctx: Ctx, m: MessageRow, stats: { sent: number; cancelled
       if (!g) return cancel("guest not found");
       if (g.muted || g.do_not_contact) return cancel("guest declined or asked not to be contacted");
       if (g.bounced) return cancel("guest address bounced");
-      if (/^reminder/.test(m.kind) && g.replied) return cancel("guest replied before the reminder went out");
+      if (/^reminder/.test(m.kind) && (g.replied || g.state !== "awaiting")) return cancel("guest replied before the reminder went out");
       if (["invite", "reminder1", "reminder2", "ack", "clarify", "note"].includes(m.kind) && run.status !== "active") return cancel("RSVP window already closed");
+      // The guest's record: everything already sent (or being sent) to them, checked before every send.
+      const prior = await db.query<{ kind: string; body_text: string }>(
+        "select kind, body_text from messages where run_id=$1 and guest_id=$2 and direction='out' and status in ('sent','sending') and id<>$3",
+        [m.run_id, m.guest_id, m.id]);
+      const ONE_SHOT = ["invite", "reminder1", "reminder2", "clarify", "note", "confirm", "waitlist"];
+      if (ONE_SHOT.includes(m.kind) && prior.some((p) => p.kind === m.kind)) return cancel(`${m.kind} already sent to this guest`);
+      if (m.kind === "clarify" && prior.some((p) => p.kind === "note")) return cancel("guest already had their one clarification");
+      if (m.kind === "ack" && prior.some((p) => p.kind === "ack" && p.body_text === m.body_text)) return cancel("same acknowledgement already sent");
+      if (m.kind === "ack" && g.state !== "attending") return cancel("guest is no longer attending");
+      if (m.kind === "confirm" && g.final_status !== "ATTENDING") return cancel("guest is not seated");
+      if (m.kind === "waitlist" && g.final_status !== "WAITLISTED") return cancel("guest is not waitlisted");
     }
   }
   if (ctx.mail.live && m.to_email && isReservedDomain(m.to_email)) {
@@ -339,7 +351,11 @@ export async function handleInbound(ctx: Ctx, mail: IncomingMail): Promise<strin
       if (g.state !== "attending") upd.clear_yes_at = now;
       Object.assign(upd, { state: "attending", plus_ones: plus });
       upd.dietary = JSON.stringify(c.dietary.map((d) => ({ category: d.category, count: d.count })));
-      if (!muted) {
+      const sameAsBefore = g.state === "attending" && g.plus_ones === plus &&
+        JSON.stringify([...(g.dietary || [])].map((d) => `${d.category}:${d.count}`).sort()) === JSON.stringify(c.dietary.map((d) => `${d.category}:${d.count}`).sort());
+      if (sameAsBefore) {
+        action = "same answer as before; no new reply sent";
+      } else if (!muted) {
         const m = T.ack(run, g, plus + 1, c.dietary);
         await enqueue(ctx, t, { runId: run.id, guestId: g.guest_id, kind: "ack", dedupe: `${run.id}:${g.guest_id}:ack:${mail.messageId}`, to: g.email, subject: m.subject, text: m.text, ...thread });
         action = "reply sent";
@@ -558,6 +574,28 @@ export async function tick(ctx: Ctx, opts: { source?: string; minIntervalMs?: nu
     } catch (e) {
       out.inboxError = (e as Error).message.slice(0, 300);
       await log(db, null, "inbox_error", out.inboxError).catch(() => {});
+    }
+    // On-time close: if an event's deadline falls within the next 20 s, wait for it here, read the inbox once more
+    // (so replies sent right up to the deadline count), then close and send the report straight away,
+    // instead of leaving it to the next scheduler run.
+    if (!opts.skipInbox && ctx.mail.inbox) {
+      const [soon] = await db.query<{ closes_at: Date | null }>(
+        "select min(closes_at) as closes_at from runs where status='active' and closes_at > $1 and closes_at <= $2",
+        [ctx.now(), new Date(ctx.now().getTime() + 20_000)]);
+      const waitMs = soon?.closes_at ? +new Date(soon.closes_at) - +ctx.now() + 500 : 0;
+      if (waitMs > 0 && Date.now() + waitMs + 20_000 < deadline) {
+        await sleepFor(ctx, waitMs);
+        try {
+          const readStart = ctx.now();
+          out.inbound = (out.inbound || 0) + (await Promise.race([
+            pollInbox(ctx),
+            new Promise<never>((_, rej) => setTimeout(() => rej(new Error("inbox check at deadline timed out after 12s")), 12_000)),
+          ]));
+          await db.query("update tick_lock set last_inbox_ok_at=greatest(last_inbox_ok_at,$1) where id=1", [readStart]);
+        } catch (e) {
+          await log(db, null, "inbox_error", (e as Error).message.slice(0, 300)).catch(() => {});
+        }
+      }
     }
     out.reminders = await scheduleReminders(ctx);
     out.closed = await closeDue(ctx);

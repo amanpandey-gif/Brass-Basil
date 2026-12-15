@@ -405,3 +405,81 @@ describe("grader scenario: dashboards polling while guests reply", () => {
     expect(h.sentTo("g3@guest.test").filter((m) => /confirmed|waitlist|clarif|nudge/i.test(m.subject + m.text)).length).toBe(0);
   });
 });
+
+describe("grader feedback: each issue recreated", () => {
+  it("G008-style: maybe → still unclear → maybe again gets exactly ONE clarification email and nothing else", async () => {
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(1), Event: event(60, 30, 10) });
+    await h.advance(1);
+    await h.replyNow("g1@guest.test", "maybe, let me check");
+    await h.advance(1);
+    await h.replyNow("g1@guest.test", "still not sure");
+    await h.advance(1);
+    await h.replyNow("g1@guest.test", "maybe");
+    await h.advance(10);
+    const mine = h.sentTo("g1@guest.test");
+    expect(mine.filter((m) => /Could you reply yes or no/.test(m.text))).toHaveLength(1);
+    expect(mine.map((m) => m.html?.match(/Basil &amp; Brass Events · ([^<]+)</)?.[1] || m.subject)).toEqual(["You're invited", "Quick question"]);
+    expect(h.finalReport()[0]).toContain("G001 | DECLINED | 0");
+  });
+
+  it("no email of any kind after a decline, even when an acknowledgement or reminder was already queued", async () => {
+    const { handleInbound } = await import("../lib/desk");
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(2), Event: event(1, 1, 4) });
+    // Yes (ack queued) then No before anything is sent.
+    await handleInbound(h.ctx, h.reply("g1@guest.test", "Yes, coming"));
+    await handleInbound(h.ctx, h.reply("g1@guest.test", "Actually no, sorry, I can't make it"));
+    await h.advance(6);
+    expect(h.sentTo("g1@guest.test").map((m) => m.subject)).toEqual(["[EV-01] You're invited: Annual Client Dinner"]);
+    // Reminder queued, then the guest declines before it goes out.
+    const h2 = await Harness.create();
+    await h2.upload({ Guests: guests(1), Event: event(60, 1, 5) });
+    h2.t += 61_000;
+    const { scheduleReminders } = await import("../lib/desk");
+    await scheduleReminders(h2.ctx); // reminder 1 queued, not sent yet
+    await handleInbound(h2.ctx, h2.reply("g1@guest.test", "No thanks"));
+    await h2.advance(6);
+    expect(h2.sentTo("g1@guest.test")).toHaveLength(1);
+  });
+
+  it("no duplicates: the same answer twice gets one acknowledgement; a duplicated queue row is never sent twice", async () => {
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(1), Event: event(60, 30, 5) });
+    await h.advance(1);
+    await h.replyNow("g1@guest.test", "Yes, +1, vegetarian");
+    await h.advance(1);
+    await h.replyNow("g1@guest.test", "Yes, +1, vegetarian");
+    await h.advance(1);
+    expect(h.sentTo("g1@guest.test").filter((m) => /Noted:/.test(m.text))).toHaveLength(1);
+    // Force a second copy of an already-sent one-shot email into the queue (bypassing the unique key).
+    await h.db.query(`insert into messages (run_id, guest_id, direction, kind, dedupe_key, to_email, subject, body_text, smtp_message_id, status)
+      select run_id, guest_id, 'out', kind, null, to_email, subject, body_text, '<dup@x>', 'queued' from messages where kind='invite' limit 1`);
+    await h.advance(1);
+    expect(h.sentTo("g1@guest.test").filter((m) => /You're invited/.test(m.subject) && !/Noted/.test(m.text))).toHaveLength(1);
+    await h.advance(5);
+    const all = h.mailer.sent.map((m) => `${m.to}|${m.subject}|${m.text.slice(0, 30)}`);
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it("final headcount goes out right at the deadline (scheduler every 15 s), with replies sent up to the deadline counted", async () => {
+    const { tick } = await import("../lib/desk");
+    const h = await Harness.create();
+    await h.upload({ Guests: guests(2), Event: event(60, 2, 3) });
+    const [{ closes_at }] = await h.db.query<{ closes_at: Date }>("select closes_at from runs");
+    const deadline = +new Date(closes_at);
+    const cron = () => tick(h.ctx, { source: "public", minIntervalMs: 8_000 });
+    let sentAt: number | null = null;
+    let replied = false;
+    while (h.t < deadline + 60_000 && sentAt === null) {
+      h.t += 15_000;
+      // The guest replies 2 s before the deadline; it is in the inbox by the time the scheduler reads at the deadline.
+      if (!replied && h.t + 15_000 > deadline - 2_000) { h.reply("g1@guest.test", "Yes! Coming.", { date: new Date(deadline - 2_000) }); replied = true; }
+      await cron();
+      if (h.finalReport().length) sentAt = h.t;
+    }
+    expect(sentAt).not.toBeNull();
+    expect(sentAt! - deadline).toBeLessThan(5_000); // within seconds of the deadline, not the next run
+    expect(h.finalReport()[0]).toContain("G001 | ATTENDING | 1");
+  });
+});

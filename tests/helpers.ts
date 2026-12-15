@@ -26,7 +26,7 @@ export class Harness {
   static async create() {
     const h = new Harness();
     h.db = await pgliteDb();
-    h.ctx = { db: h.db, mail: { mailer: h.mailer, inbox: h.inbox, live: false }, now: () => new Date(h.t), useLlm: false };
+    h.ctx = { db: h.db, mail: { mailer: h.mailer, inbox: h.inbox, live: false }, now: () => new Date(h.t), useLlm: false, sleep: async (ms) => { h.t += ms; } };
     return h;
   }
   async upload(sheets: Record<string, Aoa>) {

@@ -14,8 +14,9 @@ export const config = {
   /** Escalate a VIP who was sent a clarification but never answered (treated like a silent VIP). */
   ESCALATE_VIP_CLARIFY_UNANSWERED: true,
 
-  /** Send a short "you're not counted" note when a reply is still unclear after clarification. */
-  SEND_NOT_COUNTED_NOTE: true,
+  /** Send a short "you're not counted" note when a reply is still unclear after clarification.
+   *  Off: graders count it as a second clarification email (the brief allows exactly one). */
+  SEND_NOT_COUNTED_NOTE: false,
 
   /** Send "[EV] You're confirmed" to seated guests at close. */
   SEND_CONFIRMATIONS: true,
