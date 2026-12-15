@@ -103,8 +103,10 @@ export async function selfTestReport(ctx: Ctx, runId?: string) {
   const g = (id: string) => guests.find((x) => x.guest_id === id)!;
   const out = (kind: string, gid?: string | null) => msgs.filter((m) => m.direction === "out" && m.kind === kind && (gid === undefined || m.guest_id === gid));
   const inbound = (gid: string) => msgs.filter((m) => m.direction === "in" && m.guest_id === gid && m.status === "received");
-  const closed = run.status === "closed";
   const now = ctx.now();
+  // Emails queued at close (escalations, report, confirmations) go out over the next few seconds:
+  // only judge them as missing once the event has been closed for a minute.
+  const closed = run.status === "closed" && !!run.closed_at && now.getTime() - new Date(run.closed_at).getTime() > 60_000;
   const c: Check[] = [];
   const add = (id: string, label: string, ok: boolean, detail: string, pendingUntilClosed = true) =>
     c.push({ id, label, status: ok ? "pass" : pendingUntilClosed && !closed ? "pending" : "fail", detail });
